@@ -1,5 +1,5 @@
 import path from "node:path";
-import { formatCredits, PascalCreditLedger } from "./src/credit-ledger.mjs";
+import { formatCredits, formatTokens, PascalCreditLedger } from "./src/credit-ledger.mjs";
 import { createPascalFetch } from "./src/handler.mjs";
 import {
   ALL_MODELS,
@@ -322,13 +322,13 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
         },
         {
           key: "intercept_auto_mode_classifier",
-          label: "Handle Claude Code classifiers locally",
+          label: "Handle classifiers & prompt predictions locally",
           description:
-            "Answer Claude Code Auto Mode safety classifiers locally without spending Pascal runs or credits.",
+            "Answer Claude Code Auto Mode classifiers and Codex composer predictions locally without spending Pascal runs, tokens, or triggering 409 lock collisions.",
           default: defaults.interceptAutoModeClassifier,
-          labels: { zh: "本地放行 Claude Code Auto Mode 分类器" },
+          labels: { zh: "本地处理分类器与提示词预测" },
           descriptions: {
-            zh: "在本地直接放行 Claude Code Auto Mode 安全分类器请求，避免消耗 Pascal 运行次数与积分。",
+            zh: "在本地直接处理 Claude Code Auto Mode 安全分类器与 Codex 输入框预测请求，避免消耗 Pascal 积分及引发 409 并发锁冲突。",
           },
         },
         {
@@ -469,16 +469,25 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
             aside: true,
           });
           const cachePart =
-            acct.totalInputTokens > 0
+            acct.totalInputTokens > 0 && acct.totalCachedTokens > 0
               ? ` · cache ${((acct.totalCachedTokens / acct.totalInputTokens) * 100).toFixed(1)}%`
               : "";
-          const unmeteredPart =
-            acct.unmeteredRuns > 0 ? ` (+${acct.unmeteredRuns} unmetered)` : "";
           wins.push({
             name: "Total spent",
-            display: `${formatCredits(acct.totalCredits)} credits · ${acct.totalRuns} run${acct.totalRuns === 1 ? "" : "s"}${cachePart}${unmeteredPart}`,
+            display: `${formatCredits(acct.totalCredits)} credits · ${acct.totalRuns} run${acct.totalRuns === 1 ? "" : "s"}${cachePart}`,
             aside: true,
           });
+          if (acct.unmeteredRuns > 0) {
+            const tokenPart =
+              acct.unmeteredInputTokens > 0 || acct.unmeteredOutputTokens > 0
+                ? ` · ${formatTokens(acct.unmeteredInputTokens)} in / ${formatTokens(acct.unmeteredOutputTokens)} out`
+                : "";
+            wins.push({
+              name: "Responses (unmetered)",
+              display: `${acct.unmeteredRuns} turn${acct.unmeteredRuns === 1 ? "" : "s"}${tokenPart}`,
+              aside: true,
+            });
+          }
           return wins;
         };
 
@@ -511,7 +520,15 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
               { headers: { Authorization: `Bearer ${apiKey}` }, signal },
             );
             if (autoResp.status === 401) {
-              return { error: "Pascal API key rejected (HTTP 401)", signIn: "expired" };
+              return {
+                plan: "Pascal API",
+                ...(workspaceId ? { user: workspaceId } : {}),
+                balance: balanceLabel,
+                error: "Pascal API key rejected (HTTP 401)",
+                signIn: "expired",
+                windows: buildCreditWindows(),
+                ...(actions ? { actions } : {}),
+              };
             }
             if (autoResp.ok) {
               const autoData = await autoResp.json().catch(() => null);
@@ -602,6 +619,7 @@ export const _internal = {
   PascalRuntimeState,
   PascalCreditLedger,
   formatCredits,
+  formatTokens,
   createPascalFetch,
   listPascalScenes,
   createPascalProject,

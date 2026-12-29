@@ -106,16 +106,18 @@ export function extractPascalUsage(resultObj, run = null, outputText = "") {
   if (anthropicCacheRead !== null || anthropicCacheWrite !== null) {
     const cachedTokens = anthropicCacheRead ?? 0;
     const cacheWriteTokens = anthropicCacheWrite ?? 0;
+    const hasCacheActivity = cachedTokens > 0 || cacheWriteTokens > 0;
     const totalInput = rawInput + cachedTokens + cacheWriteTokens;
     return {
       inputTokens: totalInput,
       outputTokens,
       cachedTokens,
       cacheWriteTokens,
-      cacheReported: true,
+      cacheReported: hasCacheActivity,
       usageKeys,
       anthropicUsage: buildAnthropicUsage(rawInput, outputTokens, cachedTokens, {
         cacheWriteTokens,
+        cacheUnknown: !hasCacheActivity,
         inputIsUncached: true,
       }),
     };
@@ -134,15 +136,17 @@ export function extractPascalUsage(resultObj, run = null, outputText = "") {
   if (oaiCacheRead !== null || oaiCacheWrite !== null) {
     const cachedTokens = oaiCacheRead ?? 0;
     const cacheWriteTokens = oaiCacheWrite ?? 0;
+    const hasCacheActivity = cachedTokens > 0 || cacheWriteTokens > 0;
     return {
       inputTokens: rawInput,
       outputTokens,
       cachedTokens,
       cacheWriteTokens,
-      cacheReported: true,
+      cacheReported: hasCacheActivity,
       usageKeys,
       anthropicUsage: buildAnthropicUsage(rawInput, outputTokens, cachedTokens, {
         cacheWriteTokens,
+        cacheUnknown: !hasCacheActivity,
         inputIsUncached: false,
       }),
     };
@@ -279,6 +283,9 @@ export function extractTextFromContent(content) {
     .map((block) => {
       if (!block || typeof block !== "object") return "";
       if (block.type === "text" && typeof block.text === "string") return block.text;
+      if (block.type === "document" && block.source?.type === "text" && typeof block.source?.data === "string") {
+        return block.source.data;
+      }
       if (block.type === "tool_use") {
         return `[tool_use ${block.id || ""} ${block.name}]: ${JSON.stringify(block.input ?? {})}`;
       }
@@ -382,7 +389,9 @@ export function extractWorkspaceProjectInfo(body, autoProjectPrefix = "cc:", fal
     lower === "/var/tmp" ||
     /^\/(?:users|home|applications|etc|usr|var|opt)$/.test(lower) ||
     /^\/(?:users|home)\/[^/]+$/.test(lower) ||
-    /^[a-z]:(?:\\users\\[^\\]+)?$/i.test(cleaned)
+    /^[a-z]:(?:[\\/]users(?:[\\/][^\\/]+)?)?$/i.test(cleaned) ||
+    /^[a-z]:[\\/](?:windows[\\/])?temp$/i.test(cleaned) ||
+    /^[a-z]:[\\/]users[\\/][^\\/]+[\\/]appdata[\\/]local[\\/]temp$/i.test(cleaned)
   ) {
     return null;
   }
@@ -691,6 +700,34 @@ export function detectInternalHousekeeping(body, interceptAutoModeClassifier = t
   const sysAndPrompt = `${sys}\n${userNoTranscript}`;
   const combined = `${sys}\n${userText}`;
   const noTools = !Array.isArray(body.tools) || body.tools.length === 0;
+
+  // Codex / Orca hidden composer_predictions turns (avoid burning tokens & 409 lock collisions)
+  if (interceptAutoModeClassifier && noTools) {
+    const schemaProps = body.output_config?.format?.schema?.properties;
+    const isSingleSuggestionSchema =
+      Boolean(schemaProps && typeof schemaProps === "object") &&
+      Object.keys(schemaProps).length === 1 &&
+      Object.prototype.hasOwnProperty.call(schemaProps, "suggestion");
+    const lastMentionsSuggestion =
+      lastMsgText.includes('"suggestion"') || lastMsgText.includes("required\":[\"suggestion\"]");
+    const lastAsksPrediction =
+      lastMsgText.includes("predict the user's next message") ||
+      lastMsgText.includes("predict what the user") ||
+      lastMsgText.includes("composer_predictions");
+
+    if (
+      isSingleSuggestionSchema ||
+      (lastAsksPrediction && (lastMentionsSuggestion || lastMsgText.includes("return only json matching this schema")))
+    ) {
+      return { kind: "codex_prediction", reply: '{"suggestion":null}' };
+    }
+    if (
+      lastMsgText.includes("write the message the user is most likely to send you next") &&
+      lastMsgText.includes("no_prediction")
+    ) {
+      return { kind: "codex_prediction", reply: "NO_PREDICTION" };
+    }
+  }
 
   if (
     interceptAutoModeClassifier &&
@@ -1363,7 +1400,7 @@ export function buildFullContextBundle(body, hasTools, opts = {}) {
       usedChars += block.length;
       startIdx = i;
     } else if (sections.length === 0) {
-      sections.unshift(block.slice(0, maxContextChars - usedChars));
+      sections.unshift(block.slice(0, Math.max(0, maxContextChars - usedChars)));
       startIdx = i;
       break;
     } else {
@@ -1458,7 +1495,9 @@ export function buildResponsesInputSlice(
     }
   }
 
-  let text = parts.join("\n\n").trim() || "Hello";
+  const joined = parts.join("\n\n").trim();
+  const hasCueOnly = !joined && Boolean(extraHint);
+  let text = joined || (hasCueOnly ? "" : "Hello");
   if (hasTools) {
     const goalCtx =
       !lastIsTool && latestUserGoal.length < 80 && earliestUserGoal && earliestUserGoal !== latestUserGoal
@@ -1467,11 +1506,12 @@ export function buildResponsesInputSlice(
           ? ` ("${latestUserGoal}")`
           : "";
     const cue = lastIsTool
-      ? `\n\n[Continue the user's request${goalCtx}: return ONLY one raw JSON object — {"mode":"tools","note":"...","calls":[...]} if more local tool steps are needed, or {"mode":"final","text":"..."} if complete.]`
-      : `\n\n[Execute this workspace turn${goalCtx}: return ONLY one raw JSON object — {"mode":"tools","note":"...","calls":[...]} to run local tool steps now, or {"mode":"final","text":"..."} only if no local actions are needed.]`;
-    text = `${text}${cue}${extraHint ? ` ${extraHint}` : ""}`;
+      ? `[Continue the user's request${goalCtx}: return ONLY one raw JSON object — {"mode":"tools","note":"...","calls":[...]} if more local tool steps are needed, or {"mode":"final","text":"..."} if complete.]`
+      : `[Execute this workspace turn${goalCtx}: return ONLY one raw JSON object — {"mode":"tools","note":"...","calls":[...]} to run local tool steps now, or {"mode":"final","text":"..."} only if no local actions are needed.]`;
+    const suffix = `${cue}${extraHint ? ` ${extraHint}` : ""}`;
+    text = text ? `${text}\n\n${suffix}` : suffix;
   } else if (extraHint) {
-    text = `${text}\n\n[${extraHint}]`;
+    text = text ? `${text}\n\n[${extraHint}]` : `[${extraHint}]`;
   }
   return text;
 }

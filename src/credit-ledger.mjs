@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 const MAX_PERSISTED_THREADS = 64;
+const MAX_THREAD_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const LEDGER_VERSION = 1;
 
 function localDateKey(now = new Date()) {
@@ -26,6 +28,14 @@ export function formatCredits(n) {
   return Number(v.toFixed(4)).toString();
 }
 
+export function formatTokens(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(Math.floor(v));
+}
+
 function emptyAccount(keyHint = "") {
   const now = new Date();
   return {
@@ -39,6 +49,8 @@ function emptyAccount(keyHint = "") {
     totalRuns: 0,
     todayRuns: 0,
     unmeteredRuns: 0,
+    unmeteredInputTokens: 0,
+    unmeteredOutputTokens: 0,
     totalInputTokens: 0,
     totalOutputTokens: 0,
     totalCachedTokens: 0,
@@ -68,6 +80,8 @@ function normalizeAccount(raw, now = new Date()) {
         credits: num(m.credits),
         runs: int(m.runs),
         unmeteredRuns: int(m.unmeteredRuns),
+        unmeteredInputTokens: int(m.unmeteredInputTokens),
+        unmeteredOutputTokens: int(m.unmeteredOutputTokens),
         inputTokens: int(m.inputTokens),
         outputTokens: int(m.outputTokens),
         cachedTokens: int(m.cachedTokens),
@@ -86,6 +100,8 @@ function normalizeAccount(raw, now = new Date()) {
     totalRuns: int(raw.totalRuns),
     todayRuns: sameDay ? int(raw.todayRuns) : 0,
     unmeteredRuns: int(raw.unmeteredRuns),
+    unmeteredInputTokens: int(raw.unmeteredInputTokens),
+    unmeteredOutputTokens: int(raw.unmeteredOutputTokens),
     totalInputTokens: int(raw.totalInputTokens),
     totalOutputTokens: int(raw.totalOutputTokens),
     totalCachedTokens: int(raw.totalCachedTokens),
@@ -123,8 +139,16 @@ export class PascalCreditLedger {
         }
       }
       if (parsed.threads && typeof parsed.threads === "object") {
+        const cutoff = Date.now() - MAX_THREAD_AGE_MS;
         for (const [k, v] of Object.entries(parsed.threads)) {
-          if (typeof k === "string" && k && v && typeof v === "object" && typeof v.lastResponseId === "string") {
+          if (
+            typeof k === "string" &&
+            k &&
+            v &&
+            typeof v === "object" &&
+            typeof v.lastResponseId === "string" &&
+            (!v.updatedAt || v.updatedAt >= cutoff)
+          ) {
             this.threads.set(k, v);
           }
         }
@@ -134,9 +158,20 @@ export class PascalCreditLedger {
     }
   }
 
+  pruneExpiredThreads(nowMs = Date.now()) {
+    const cutoff = nowMs - MAX_THREAD_AGE_MS;
+    for (const [k, v] of this.threads.entries()) {
+      if (v?.updatedAt && v.updatedAt < cutoff) {
+        this.threads.delete(k);
+      }
+    }
+  }
+
   save() {
     if (!this.storagePath) return;
+    let tmpPath = "";
     try {
+      this.pruneExpiredThreads();
       const dir = path.dirname(this.storagePath);
       fs.mkdirSync(dir, { recursive: true });
       const payload = {
@@ -145,11 +180,27 @@ export class PascalCreditLedger {
         accounts: Object.fromEntries(this.accounts.entries()),
         threads: Object.fromEntries(this.threads.entries()),
       };
-      const tmpPath = `${this.storagePath}.${process.pid}.${Date.now()}.tmp`;
+      const suffix = crypto.randomBytes(4).toString("hex");
+      tmpPath = `${this.storagePath}.${process.pid}.${Date.now()}.${suffix}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
-      fs.renameSync(tmpPath, this.storagePath);
+      try {
+        fs.renameSync(tmpPath, this.storagePath);
+        tmpPath = "";
+      } catch (renameErr) {
+        if (renameErr?.code === "EPERM" || renameErr?.code === "EACCES") {
+          fs.copyFileSync(tmpPath, this.storagePath);
+        } else {
+          throw renameErr;
+        }
+      }
     } catch (err) {
       this.log?.("warn", "Failed to save Pascal credit ledger", { error: err?.message || String(err) });
+    } finally {
+      if (tmpPath) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {}
+      }
     }
   }
 
@@ -188,8 +239,10 @@ export class PascalCreditLedger {
       acct.totalCredits += safeCredits;
       acct.todayCredits += safeCredits;
       acct.monthCredits += safeCredits;
-    } else if (countRun) {
-      acct.unmeteredRuns += 1;
+    } else {
+      if (countRun) acct.unmeteredRuns += 1;
+      acct.unmeteredInputTokens += safeIn;
+      acct.unmeteredOutputTokens += safeOut;
     }
 
     if (countRun) {
@@ -206,14 +259,18 @@ export class PascalCreditLedger {
       credits: 0,
       runs: 0,
       unmeteredRuns: 0,
+      unmeteredInputTokens: 0,
+      unmeteredOutputTokens: 0,
       inputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
     };
     if (hasCredits) {
       mStats.credits += safeCredits;
-    } else if (countRun) {
-      mStats.unmeteredRuns += 1;
+    } else {
+      if (countRun) mStats.unmeteredRuns += 1;
+      mStats.unmeteredInputTokens += safeIn;
+      mStats.unmeteredOutputTokens += safeOut;
     }
     if (countRun) mStats.runs += 1;
     mStats.inputTokens += safeIn;

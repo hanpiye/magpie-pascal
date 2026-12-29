@@ -809,12 +809,32 @@ test("extractPascalUsage handles OpenAI, Anthropic, run-level, and unreported ca
     cache_read_input_tokens: 400,
   });
 
-  // 2. OpenAI Responses turn 1 (explicitly reported 0 cached_tokens -> not unknown)
+  // 2. OpenAI Responses with hardcoded cached_tokens: 0 -> magpie_cache_unknown: true
   const oaiZero = _internal.extractPascalUsage({
     usage: { input_tokens: 1000, output_tokens: 50, input_tokens_details: { cached_tokens: 0 } },
   });
-  assert.equal(oaiZero.cacheReported, true);
-  assert.deepEqual(oaiZero.anthropicUsage, { input_tokens: 1000, output_tokens: 50 });
+  assert.equal(oaiZero.cacheReported, false);
+  assert.deepEqual(oaiZero.anthropicUsage, {
+    input_tokens: 1000,
+    output_tokens: 50,
+    magpie_cache_unknown: true,
+  });
+
+  // 2b. Anthropic format with both cache fields 0 -> magpie_cache_unknown: true
+  const anthZero = _internal.extractPascalUsage({
+    usage: {
+      input_tokens: 1000,
+      output_tokens: 50,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  });
+  assert.equal(anthZero.cacheReported, false);
+  assert.deepEqual(anthZero.anthropicUsage, {
+    input_tokens: 1000,
+    output_tokens: 50,
+    magpie_cache_unknown: true,
+  });
 
   // 3. Anthropic format (input_tokens already excludes cache_read/cache_creation)
   const anth = _internal.extractPascalUsage({
@@ -1224,6 +1244,356 @@ test("Architect Responses isolates threads by toolsHash and effort=none avoids u
   });
   assert.equal(fastRes.status, 200);
   assert.equal(autoTriggers, 1);
+});
+
+test("v0.2.2 fixes: Codex predictions interception, pascal/ prefix, Windows forward-slash dirs, and document blocks", async () => {
+  // 1. Codex JSON-schema composer_predictions intercepted locally
+  const codexPredBody = {
+    model: "claude-opus-5-6-architect-pro",
+    stream: true,
+    messages: [
+      { role: "user", content: "fix the login bug" },
+      { role: "assistant", content: "Fixed it; tests pass." },
+      {
+        role: "user",
+        content:
+          'Predict the user\'s next message.\n\nReturn only JSON matching this schema: {"type":"object","properties":{"suggestion":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["suggestion"]}.',
+      },
+    ],
+  };
+  assert.deepEqual(_internal.detectInternalHousekeeping(codexPredBody, true), {
+    kind: "codex_prediction",
+    reply: '{"suggestion":null}',
+  });
+  assert.equal(_internal.detectInternalHousekeeping(codexPredBody, false), null);
+
+  // Schema-only via output_config.format.schema
+  assert.deepEqual(
+    _internal.detectInternalHousekeeping(
+      {
+        stream: false,
+        output_config: { format: { type: "json_schema", schema: { properties: { suggestion: {} } } } },
+        messages: [{ role: "user", content: "Next?" }],
+      },
+      true,
+    ),
+    { kind: "codex_prediction", reply: '{"suggestion":null}' },
+  );
+
+  // Orca plain-text composer prediction
+  assert.deepEqual(
+    _internal.detectInternalHousekeeping(
+      {
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content:
+              "Write the message the user is most likely to send you next. Reply NO_PREDICTION only if the user has said they are done.",
+          },
+        ],
+      },
+      true,
+    ),
+    { kind: "codex_prediction", reply: "NO_PREDICTION" },
+  );
+
+  // Normal user message mentioning "suggestion" must NOT be falsely intercepted
+  assert.equal(
+    _internal.detectInternalHousekeeping(
+      {
+        stream: true,
+        messages: [{ role: "user", content: 'Can you add a "suggestion" field to our API response?' }],
+      },
+      true,
+    ),
+    null,
+  );
+
+  // End-to-end through loader.fetch: zero upstream calls, valid SSE returning {"suggestion":null}
+  let upstreamCalled = 0;
+  const hooks = await PascalAuthPlugin(
+    {},
+    {
+      _fetch: async () => {
+        upstreamCalled += 1;
+        throw new Error("Should not hit upstream for Codex prediction");
+      },
+    },
+  );
+  const loader = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_pred_test" }));
+  const predRes = await loader.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify(codexPredBody),
+  });
+  assert.equal(predRes.status, 200);
+  assert.equal(upstreamCalled, 0);
+  const predSse = await parseAnthropicSse(predRes);
+  const predText = predSse
+    .filter((e) => e.data?.delta?.type === "text_delta")
+    .map((e) => e.data.delta.text)
+    .join("");
+  assert.equal(predText, '{"suggestion":null}');
+
+  // 2. pascal/ provider prefix stripped before routing
+  assert.deepEqual(_internal.resolveTargetEngine("pascal/claude-opus-5-6-architect-pro", {}), {
+    mode: "architect",
+    modelId: "architect-pro",
+  });
+  assert.deepEqual(_internal.resolveTargetEngine("pascal/gpt-6-3-astra", {}), {
+    mode: "automation",
+    modelId: "gpt-6-3-astra",
+    effort: "medium",
+  });
+
+  // 3. Windows forward-slash home & temp directories rejected; real project accepted
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:/Users/Hanpiye"), null);
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:/Users"), null);
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:/Users/Hanpiye/AppData/Local/Temp"), null);
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:\\Windows\\Temp"), null);
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "D:/Desktop/my-app")?.projectName, "cc:my-app");
+
+  // 4. Plain-text document blocks extracted cleanly
+  const docText = _internal.extractStableMessageText([
+    { type: "document", source: { type: "text", data: "Spec section 1" } },
+    { type: "text", text: "Summarize above" },
+  ]);
+  assert.match(docText, /Spec section 1/);
+  assert.match(docText, /Summarize above/);
+
+  // 5. buildResponsesInputSlice omits spurious "Hello" when retrying with empty slice + extraHint
+  const retrySlice = _internal.buildResponsesInputSlice(
+    [{ role: "user", content: "Inspect repo" }],
+    1,
+    true,
+    new Map(),
+    "Inspect repo",
+    "Inspect repo",
+    "Reminder: output JSON only.",
+  );
+  assert.equal(retrySlice.startsWith("Hello"), false);
+  assert.match(retrySlice, /Reminder: output JSON only\./);
+});
+
+test("v0.2.2 fixes: wrap-around 429 slot rotation, 404 automation recovery, and concurrent create deduplication", async () => {
+  let createCalls = 0;
+  const triggeredIds = [];
+  let deletedOnce = false;
+  let triggerSeq = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "proj_rot", ownerId: "u_rot", name: "Default" }] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "GET") {
+      await new Promise((r) => setTimeout(r, 15));
+      return Response.json({ automations: [] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "POST") {
+      const payload = JSON.parse(init.body);
+      if (payload.command.action === "create") {
+        createCalls += 1;
+        const name = payload.command.specification.name;
+        return Response.json({ automation: { id: `auto_${name}_${createCalls}`, revision: 1 } });
+      }
+      if (payload.command.action === "trigger") {
+        triggerSeq += 1;
+        triggeredIds.push(payload.command.id);
+        // Simulate 429 on slot 1 -> rotates to slot 2; then later 429 on slot 2 -> wraps back to slot 1!
+        if (triggerSeq === 1 || triggerSeq === 3) {
+          return Response.json({ message: "hourly limit" }, { status: 429 });
+        }
+        // Simulate deleted automation returning 404 once -> evicts cache and recreates
+        if (triggerSeq === 5 && !deletedOnce) {
+          deletedOnce = true;
+          return Response.json({ message: "automation not found" }, { status: 404 });
+        }
+        return Response.json({ runId: `run_${triggerSeq}` });
+      }
+    }
+    if (u.includes("/api/project-runs/")) {
+      return Response.json({
+        run: {
+          id: u.split("/").pop(),
+          status: "completed",
+          credits: 1,
+          result: { output_text: "OK", usage: { input_tokens: 100, output_tokens: 5 } },
+        },
+      });
+    }
+    throw new Error(`Unexpected: ${method} ${u}`);
+  };
+
+  // Part A: Concurrent cold-start requests on same slot only create ONCE
+  const hooksDedup = await PascalAuthPlugin({}, { _fetch: mockFetch, pollIntervalMs: 5, maxSlots: 2 });
+  const loaderDedup = await hooksDedup.auth.loader(async () => ({ type: "api", key: "sk_live_dedup_key" }));
+  const state = new _internal.PascalRuntimeState();
+  const [id1, id2] = await Promise.all([
+    state.ensureSavedAutomation({
+      origin: "https://editor.pascal.app",
+      apiKey: "sk_live_dedup_key",
+      workspaceId: "personal:u_rot",
+      projectId: "proj_rot",
+      kind: "chat",
+      modelId: "claude-sonnet-5-6",
+      effort: "medium",
+      slot: 1,
+      instructions: "Test",
+      maxCredits: 300,
+      maxDurationSec: 600,
+      upstreamFetch: mockFetch,
+    }),
+    state.ensureSavedAutomation({
+      origin: "https://editor.pascal.app",
+      apiKey: "sk_live_dedup_key",
+      workspaceId: "personal:u_rot",
+      projectId: "proj_rot",
+      kind: "chat",
+      modelId: "claude-sonnet-5-6",
+      effort: "medium",
+      slot: 1,
+      instructions: "Test",
+      maxCredits: 300,
+      maxDurationSec: 600,
+      upstreamFetch: mockFetch,
+    }),
+  ]);
+  assert.equal(id1, id2);
+  assert.equal(createCalls, 1);
+
+  // Part B: Wrap-around 429 rotation (slot 1 -> slot 2 -> wrap back to slot 1) + 404 recovery
+  createCalls = 0;
+  const reqBody = JSON.stringify({
+    model: "claude-sonnet-5-6",
+    stream: false,
+    messages: [{ role: "user", content: "Ping" }],
+  });
+
+  // Req 1: slot 1 hits 429 -> rotates to slot 2 and succeeds
+  const r1 = await loaderDedup.fetch("https://editor.pascal.app/v1/messages", { method: "POST", body: reqBody });
+  assert.equal(r1.status, 200);
+  // Req 2: starts on slot 2, hits 429 -> WRAPS around back to slot 1 and succeeds!
+  const r2 = await loaderDedup.fetch("https://editor.pascal.app/v1/messages", { method: "POST", body: reqBody });
+  assert.equal(r2.status, 200);
+  assert.equal(triggeredIds[0].includes(":medium_"), true); // slot 1
+  assert.equal(triggeredIds[1].includes(":medium:2_"), true); // slot 2
+  assert.equal(triggeredIds[2].includes(":medium:2_"), true); // slot 2 (429)
+  assert.equal(triggeredIds[3].includes(":medium_"), true); // wrapped to slot 1!
+
+  // Req 3: cached slot 1 returns 404 -> evicts cache, recreates, and succeeds!
+  const r3 = await loaderDedup.fetch("https://editor.pascal.app/v1/messages", { method: "POST", body: reqBody });
+  assert.equal(r3.status, 200);
+  assert.equal(deletedOnce, true);
+  assert.notEqual(triggeredIds[5], triggeredIds[4]);
+});
+
+test("v0.2.2 fixes: trailing SSE flush, live thinking+completed text, unmetered usage card, 401 resilience, and thread TTL", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-pascal-v022-"));
+  try {
+    let callIdx = 0;
+    let automationsStatus = 200;
+    const mockFetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/api/scenes")) {
+        return Response.json({ scenes: [{ id: "proj_sse", ownerId: "u_sse", name: "Default" }] });
+      }
+      if (u.includes("/api/workspace/automations")) {
+        if (automationsStatus === 401) {
+          return Response.json({ error: "expired" }, { status: 401 });
+        }
+        return Response.json({ automations: [] });
+      }
+      if (u.endsWith("/api/v1/responses")) {
+        callIdx += 1;
+        // Emit thinking delta, NO output_text delta, and an UNTERMINATED final data: line (no trailing \n)
+        const stream = makeSseStream([
+          `data: ${JSON.stringify({ type: "response.created", response: { id: `resp_tr_${callIdx}` } })}\n\n`,
+          `data: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "Deep thought" })}\n\n`,
+          `data: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              id: `resp_tr_${callIdx}`,
+              status: "completed",
+              output_text: "Final answer without trailing newline",
+              usage: {
+                input_tokens: 321500,
+                output_tokens: 1000,
+                input_tokens_details: { cached_tokens: 0 },
+              },
+            },
+          })}`,
+        ]);
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+
+    const magpieMock = { ...makeMockMagpie(), cardActions: true };
+    const hooks = await PascalAuthPlugin({ directory: dir, magpie: magpieMock }, { _fetch: mockFetch });
+    const authFn = async () => ({ type: "api", key: "sk_live_v022_card_key" });
+    const loader = await hooks.auth.loader(authFn);
+
+    const res = await loader.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5-6-architect-pro",
+        stream: true,
+        messages: [{ role: "user", content: "Explain" }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const events = await parseAnthropicSse(res);
+    const thinking = events
+      .filter((e) => e.data?.delta?.type === "thinking_delta")
+      .map((e) => e.data.delta.thinking)
+      .join("");
+    const text = events
+      .filter((e) => e.data?.delta?.type === "text_delta")
+      .map((e) => e.data.delta.text)
+      .join("");
+    const msgDelta = events.find((e) => e.event === "message_delta");
+
+    assert.equal(thinking, "Deep thought");
+    assert.equal(text, "Final answer without trailing newline");
+    assert.equal(msgDelta.data.usage.input_tokens, 321500);
+    assert.equal(msgDelta.data.usage.output_tokens, 1000);
+    assert.equal(msgDelta.data.usage.magpie_cache_unknown, true);
+
+    // Usage card: no misleading "cache 0.0%", dedicated Responses (unmetered) row with token totals
+    const usageOk = await hooks.auth.usage(authFn);
+    const totalWin = usageOk.windows.find((w) => w.name === "Total spent");
+    assert.equal(totalWin.display.includes("cache 0.0%"), false);
+    const unmeteredWin = usageOk.windows.find((w) => w.name === "Responses (unmetered)");
+    assert.ok(unmeteredWin);
+    assert.equal(unmeteredWin.display, "1 turn · 321.5K in / 1K out");
+
+    // When /api/workspace/automations returns 401, credit windows & balance are STILL preserved!
+    automationsStatus = 401;
+    const usage401 = await hooks.auth.usage(authFn);
+    assert.equal(usage401.signIn, "expired");
+    assert.equal(usage401.balance, "0 cr used");
+    assert.ok(usage401.windows.some((w) => w.name === "Responses (unmetered)"));
+
+    // Thread TTL eviction: write an expired 10-day-old thread to ledger and reload
+    const ledgerPath = join(dir, "pascal-credits-usage.json");
+    const ledger1 = new _internal.PascalCreditLedger(ledgerPath);
+    ledger1.threads.set("expired-key", {
+      lastResponseId: "resp_old",
+      updatedAt: Date.now() - 10 * 24 * 60 * 60 * 1000,
+    });
+    ledger1.threads.set("fresh-key", {
+      lastResponseId: "resp_fresh",
+      updatedAt: Date.now(),
+    });
+    ledger1.save();
+    const ledger2 = new _internal.PascalCreditLedger(ledgerPath);
+    assert.equal(ledger2.getThread("expired-key"), undefined);
+    assert.equal(ledger2.getThread("fresh-key")?.lastResponseId, "resp_fresh");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 

@@ -1,4 +1,5 @@
 export const PROVIDER = "pascal";
+export const PLUGIN_VERSION = "0.2.2";
 export const DEFAULT_ORIGIN = "https://editor.pascal.app";
 export const ANTHROPIC_NPM = "@ai-sdk/anthropic";
 
@@ -33,7 +34,7 @@ export const PRIMARY_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "Pro · Cache",
+    tag: "Pro · Delta",
   },
   {
     id: "claude-opus-5-6-architect-high",
@@ -42,7 +43,7 @@ export const PRIMARY_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "High · Cache",
+    tag: "High · Delta",
   },
   {
     id: "claude-sonnet-5-6",
@@ -81,7 +82,7 @@ export const EXTRA_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "Med · Cache",
+    tag: "Med · Delta",
   },
   {
     id: "architect-low",
@@ -90,7 +91,7 @@ export const EXTRA_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "Low · Cache",
+    tag: "Low · Delta",
   },
   {
     id: "gpt-6-3-astra",
@@ -339,6 +340,7 @@ export function resolveTargetEngine(requestedModel, body, effortHeader = "") {
   const clean = String(requestedModel || "claude-opus-5-6")
     .trim()
     .toLowerCase()
+    .replace(/^pascal\//i, "")
     .replace(/\[1m\]$/i, "")
     .replace(/@\d+[km]$/i, "")
     .trim();

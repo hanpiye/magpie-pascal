@@ -266,6 +266,7 @@ async function handleAutomationModelRun({
     let startResp = null;
     let startText = "";
     let startJson = null;
+    let resynced404 = false;
 
     for (let attempt = 0; attempt < settings.maxSlots; attempt++) {
       const automationId = await state.ensureSavedAutomation({
@@ -314,15 +315,37 @@ async function handleAutomationModelRun({
         break;
       }
 
-      if (startResp.status === 429 && slot < settings.maxSlots) {
+      if (startResp.status === 404 && !resynced404) {
+        resynced404 = true;
+        state.log("warn", "Saved automation returned 404 on trigger; evicting cache and re-syncing", {
+          automationId,
+          slot,
+          modelId: target.modelId,
+        });
+        state.evictSavedAutomation({
+          origin,
+          apiKey,
+          workspaceId,
+          projectId,
+          kind,
+          modelId: target.modelId,
+          effort: eff,
+          slot,
+        });
+        attempt -= 1;
+        continue;
+      }
+
+      if (startResp.status === 429 && attempt < settings.maxSlots - 1) {
+        const nextSlot = (slot % settings.maxSlots) + 1;
         state.log("warn", "Saved automation slot hit 429; rotating to next slot", {
           kind,
           modelId: target.modelId,
           effort: eff,
           oldSlot: slot,
-          newSlot: slot + 1,
+          newSlot: nextSlot,
         });
-        slot += 1;
+        slot = nextSlot;
         state.activeSlotMap.set(slotKey, slot);
         continue;
       }
@@ -421,6 +444,8 @@ async function handleAutomationModelRun({
         );
         err.anthropicType = mapStatusToAnthropicErrorType(pollResp.status);
         throw err;
+      } else {
+        await pollResp.body?.cancel().catch(() => {});
       }
 
       if (onPing && Date.now() - lastPingAt >= settings.pingIntervalMs) {
@@ -430,15 +455,29 @@ async function handleAutomationModelRun({
       await sleep(settings.pollIntervalMs, controller.signal);
     }
 
-    taskTracker.runId = null;
-    taskTracker.responseId = null;
-
     if (!run || (run.status !== "completed" && run.status !== "waiting")) {
+      if (!run || run.status === "running" || run.status === "queued" || run.status === "in_progress") {
+        void cancelPascalRun(
+          origin,
+          apiKey,
+          workspaceId,
+          runId,
+          taskTracker.responseId,
+          projectId,
+          state.log,
+          upstreamFetch,
+        );
+      }
+      taskTracker.runId = null;
+      taskTracker.responseId = null;
       const errMsg = run?.error || `Pascal run ended with status: ${run?.status || "timeout"}`;
       const err = makePascalHttpError(502, `[Pascal ${run?.status || "timeout"}] ${errMsg}`);
       err.anthropicType = "api_error";
       throw err;
     }
+
+    taskTracker.runId = null;
+    taskTracker.responseId = null;
 
     let resultObj = run.result;
     let outputText = extractOutputTextFromResponse(resultObj);
@@ -446,11 +485,19 @@ async function handleAutomationModelRun({
       try {
         const rResp = await upstreamFetch(
           `${v1Base}/responses/${encodeURIComponent(run.responseId)}`,
-          { headers: { Authorization: `Bearer ${apiKey}` }, signal: controller.signal },
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "X-Pascal-Project": projectId,
+            },
+            signal: controller.signal,
+          },
         );
         if (rResp.ok) {
           resultObj = await rResp.json();
           outputText = extractOutputTextFromResponse(resultObj);
+        } else {
+          await rResp.body?.cancel().catch(() => {});
         }
       } catch {}
     }
@@ -647,7 +694,7 @@ async function handleAutomationModelRun({
     state.log("info", "Pascal model run completed", {
       runId: run.id,
       model: resultObj?.model || target.modelId,
-      credits: run.credits,
+      credits: runCredits,
       inputTokens,
       cachedTokens,
       ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
@@ -1112,6 +1159,7 @@ async function handleArchitectResponses({
     let liveIdx = 0;
     let liveOpenType = null;
     let liveOpenIdx = -1;
+    let emittedText = false;
     const closeLiveBlk = () => {
       if (liveOpenType && emit) {
         emit(encodeSse("content_block_stop", { type: "content_block_stop", index: liveOpenIdx }));
@@ -1135,86 +1183,100 @@ async function handleArchitectResponses({
       }
     };
 
+    const processLine = (rawLine) => {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line) return;
+      if (line.startsWith(":")) {
+        if (onPing && Date.now() - lastPingAt >= settings.pingIntervalMs) {
+          onPing();
+          lastPingAt = Date.now();
+        }
+        return;
+      }
+      if (!line.startsWith("data:")) return;
+      const dstr = line.slice(5).trim();
+      if (!dstr || dstr === "[DONE]") return;
+      let ev;
+      try {
+        ev = JSON.parse(dstr);
+      } catch {
+        return;
+      }
+
+      const evType = ev?.type || "";
+      if (evType === "response.created" || evType === "response.in_progress") {
+        const rid = ev?.response?.id;
+        if (rid) {
+          activeRespId = rid;
+          respTracker.responseId = rid;
+        }
+      } else if (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning.delta") {
+        const delta = typeof ev?.delta === "string" ? ev.delta : "";
+        if (delta) {
+          streamedThinking += delta;
+          if (allowLiveChatStream && emit) {
+            ensureLiveBlk("thinking");
+            emit(
+              encodeSse("content_block_delta", {
+                type: "content_block_delta",
+                index: liveOpenIdx,
+                delta: { type: "thinking_delta", thinking: delta },
+              }),
+            );
+          }
+        }
+      } else if (evType === "response.output_text.delta") {
+        const delta = typeof ev?.delta === "string" ? ev.delta : "";
+        if (delta) {
+          streamedText += delta;
+          if (allowLiveChatStream && emit) {
+            ensureLiveBlk("text");
+            emit(
+              encodeSse("content_block_delta", {
+                type: "content_block_delta",
+                index: liveOpenIdx,
+                delta: { type: "text_delta", text: delta },
+              }),
+            );
+            emittedText = true;
+          }
+        }
+      } else if (evType === "response.completed" || evType === "response.incomplete") {
+        finalResponse = ev?.response || ev;
+      } else if (evType === "response.failed") {
+        finalResponse = ev?.response || ev;
+        failedErr = finalResponse?.error || ev?.error || { message: "Pascal response failed" };
+      } else if (evType === "error") {
+        failedErr = ev?.error || { message: ev?.message || "Pascal stream error" };
+      }
+
+      if (!allowLiveChatStream && onPing && Date.now() - lastPingAt >= settings.pingIntervalMs) {
+        onPing();
+        lastPingAt = Date.now();
+      }
+    };
+
     while (reader) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       let nl;
       while ((nl = buf.indexOf("\n")) !== -1) {
-        const line = buf.slice(0, nl).replace(/\r$/, "");
+        const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (!line) continue;
-        if (line.startsWith(":")) {
-          if (onPing && Date.now() - lastPingAt >= settings.pingIntervalMs) {
-            onPing();
-            lastPingAt = Date.now();
-          }
-          continue;
-        }
-        if (!line.startsWith("data:")) continue;
-        const dstr = line.slice(5).trim();
-        if (!dstr || dstr === "[DONE]") continue;
-        let ev;
-        try {
-          ev = JSON.parse(dstr);
-        } catch {
-          continue;
-        }
-
-        const evType = ev?.type || "";
-        if (evType === "response.created" || evType === "response.in_progress") {
-          const rid = ev?.response?.id;
-          if (rid) {
-            activeRespId = rid;
-            respTracker.responseId = rid;
-          }
-        } else if (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning.delta") {
-          const delta = typeof ev?.delta === "string" ? ev.delta : "";
-          if (delta) {
-            streamedThinking += delta;
-            if (allowLiveChatStream && emit) {
-              ensureLiveBlk("thinking");
-              emit(
-                encodeSse("content_block_delta", {
-                  type: "content_block_delta",
-                  index: liveOpenIdx,
-                  delta: { type: "thinking_delta", thinking: delta },
-                }),
-              );
-            }
-          }
-        } else if (evType === "response.output_text.delta") {
-          const delta = typeof ev?.delta === "string" ? ev.delta : "";
-          if (delta) {
-            streamedText += delta;
-            if (allowLiveChatStream && emit) {
-              ensureLiveBlk("text");
-              emit(
-                encodeSse("content_block_delta", {
-                  type: "content_block_delta",
-                  index: liveOpenIdx,
-                  delta: { type: "text_delta", text: delta },
-                }),
-              );
-            }
-          }
-        } else if (evType === "response.completed" || evType === "response.incomplete") {
-          finalResponse = ev?.response || ev;
-        } else if (evType === "response.failed") {
-          finalResponse = ev?.response || ev;
-          failedErr = finalResponse?.error || ev?.error || { message: "Pascal response failed" };
-        } else if (evType === "error") {
-          failedErr = ev?.error || { message: ev?.message || "Pascal stream error" };
-        }
-
-        if (!allowLiveChatStream && onPing && Date.now() - lastPingAt >= settings.pingIntervalMs) {
-          onPing();
-          lastPingAt = Date.now();
-        }
+        processLine(line);
       }
+    }
+    buf += decoder.decode();
+    if (buf) {
+      for (const trailingLine of buf.split("\n")) {
+        processLine(trailingLine);
+      }
+      buf = "";
     }
 
     if (failedErr) {
+      closeLiveBlk();
       return { failedErr, liveIdx };
     }
 
@@ -1237,6 +1299,8 @@ async function handleArchitectResponses({
               finalResponse = polled;
               break;
             }
+          } else {
+            await pResp.body?.cancel().catch(() => {});
           }
         } catch {}
       }
@@ -1248,7 +1312,7 @@ async function handleArchitectResponses({
     respTracker.responseId = null;
 
     if (allowLiveChatStream && emit) {
-      if (liveIdx === 0 && outputText) {
+      if (!emittedText && outputText) {
         ensureLiveBlk("text");
         emit(
           encodeSse("content_block_delta", {
@@ -1257,6 +1321,7 @@ async function handleArchitectResponses({
             delta: { type: "text_delta", text: outputText },
           }),
         );
+        emittedText = true;
       } else if (liveIdx === 0) {
         ensureLiveBlk("text");
       }
@@ -1460,14 +1525,31 @@ async function handleArchitectResponses({
       parsed.parsedMode !== "final" &&
       (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText))
     ) {
+      const skippedUsage = extractPascalUsage(outcome.response, null, outcome.outputText);
+      const skippedCredits = extractCreditsFromOutcome(outcome.response, null, outcome.upstreamHeaders);
+      if (skippedCredits !== null || skippedUsage.inputTokens > 0) {
+        state.ledger?.recordRun(apiKeyHash, {
+          keyHint: apiKey.length >= 4 ? `…${apiKey.slice(-4)}` : "",
+          workspaceId,
+          model: target.modelId,
+          credits: skippedCredits,
+          inputTokens: skippedUsage.inputTokens,
+          outputTokens: skippedUsage.outputTokens,
+          cachedTokens: skippedUsage.cachedTokens,
+          countRun: false,
+        });
+      }
+      const chainPrevId = outcome.response?.id || null;
+      const retryStartIdx = chainPrevId ? chatMsgs.length : 0;
       state.log("warn", "Detected Pascal Architect scene refusal; retrying once with explicit JSON reminder", {
         respId: outcome.respId,
         model: target.modelId,
+        chainedPrevId: Boolean(chainPrevId),
       });
       retried = true;
       const retryOut = await executeResponsesTurn(
-        outcome.respId,
-        chatMsgs.length,
+        chainPrevId,
+        retryStartIdx,
         "Reminder: you are generating ONLY the JSON decision object for the external local CLI (never refuse as a 3D scene editor). Return {\"mode\":\"tools\",\"calls\":[...]} or {\"mode\":\"final\",\"text\":\"...\"}.",
         { allowLiveChatStream: false, emit: null, onPing },
       );
@@ -1547,8 +1629,6 @@ async function handleArchitectResponses({
       ...(turnCredits !== null ? { credits: turnCredits } : {}),
       cacheReported,
       usageKeys,
-      usageRaw: outcome.response?.usage || null,
-      responseKeys: outcome.response && typeof outcome.response === "object" ? Object.keys(outcome.response) : [],
       ...(Object.keys(pascalHeaders).length > 0 ? { pascalHeaders } : {}),
       outputTokens,
       stopReason,

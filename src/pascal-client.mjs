@@ -1,9 +1,41 @@
+import { PLUGIN_VERSION } from "./models.mjs";
 import {
   extractWorkspaceProjectInfo,
   findLatestGenerationScene,
   randomHex,
   sha256,
 } from "./protocol.mjs";
+
+function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function makeScopedTimeoutSignal(ms = 30000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ms);
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup() {
+      clearTimeout(timer);
+    },
+  };
+}
 
 export function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -89,7 +121,7 @@ export async function createPascalProject(origin, apiKey, projectName, signal, u
       params: {
         protocolVersion: "2025-03-26",
         capabilities: {},
-        clientInfo: { name: "magpie-pascal", version: "0.1.0" },
+        clientInfo: { name: "magpie-pascal", version: PLUGIN_VERSION },
       },
     }),
     signal,
@@ -393,6 +425,8 @@ export class PascalRuntimeState {
     this.accountDefaultsCache = new Map();
     // key: `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${effort}|${slot}` -> { id, revision, instrHash }
     this.automationCache = new Map();
+    // key: same as automationCache -> Promise<string>
+    this.automationEnsureInFlight = new Map();
     // key: `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${effort}` -> slot (1..maxSlots)
     this.activeSlotMap = new Map();
     // key: `${origin}|${apiKeyHash}|${projectId}|${modelId}|${sessionKey}` -> { lastResponseId, lastMsgCount, prevUserCount, prevUserHash, instructions, toolsHash }
@@ -461,6 +495,10 @@ export class PascalRuntimeState {
   evictProjectFromWorkspaceCache(origin, apiKeyHash, projectId) {
     if (!projectId) return;
     const prefix = `${origin}|${apiKeyHash}|`;
+    const defaults = this.accountDefaultsCache.get(`${origin}|${apiKeyHash}`);
+    if (defaults?.projectId === projectId) {
+      defaults.projectId = "";
+    }
     for (const [k, v] of this.workspaceProjectCache.entries()) {
       if (k.startsWith(prefix) && v?.projectId === projectId) {
         this.workspaceProjectCache.delete(k);
@@ -472,6 +510,13 @@ export class PascalRuntimeState {
       }
     }
     this.projectStatsMap.delete(`${prefix}${projectId}`);
+  }
+
+  evictSavedAutomation({ origin, apiKey, workspaceId, projectId, kind, modelId, effort, slot }) {
+    const eff = effort || "medium";
+    const apiKeyHash = sha256(apiKey);
+    const cacheKey = `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${eff}|${slot}`;
+    this.automationCache.delete(cacheKey);
   }
 
   async rotateWorkspaceProject(
@@ -488,17 +533,18 @@ export class PascalRuntimeState {
     let pending = this.projectRotationInFlight.get(rotKey);
     if (!pending) {
       const defaults = this.getAccountDefaults(origin, apiKeyHash);
+      const scoped = makeScopedTimeoutSignal(30000);
       pending = (async () => {
         try {
-          const scenes = await listPascalScenes(origin, apiKey, signal, upstreamFetch);
+          const scenes = await listPascalScenes(origin, apiKey, scoped.signal, upstreamFetch);
           const latest = findLatestGenerationScene(scenes, currentEntry.baseProjectName);
           const nextGen = Math.max(currentEntry.generation || 1, latest?.generation || 1) + 1;
           const nextName = `${currentEntry.baseProjectName}-r${nextGen}`.slice(0, 180);
 
-          let newProjectId = await createPascalProject(origin, apiKey, nextName, signal, upstreamFetch);
+          let newProjectId = await createPascalProject(origin, apiKey, nextName, scoped.signal, upstreamFetch);
           let resolvedWs = currentEntry.workspaceId || defaults.workspaceId;
           if (!newProjectId || !resolvedWs) {
-            const refreshed = await listPascalScenes(origin, apiKey, signal, upstreamFetch);
+            const refreshed = await listPascalScenes(origin, apiKey, scoped.signal, upstreamFetch);
             const created = refreshed.find(
               (s) =>
                 (newProjectId && (s.id || s.projectId) === newProjectId) ||
@@ -541,11 +587,12 @@ export class PascalRuntimeState {
           return currentEntry;
         }
       })().finally(() => {
+        scoped.cleanup();
         this.projectRotationInFlight.delete(rotKey);
       });
       this.projectRotationInFlight.set(rotKey, pending);
     }
-    return pending;
+    return awaitWithAbort(pending, signal);
   }
 
   async resolveProjectAndWorkspace({
@@ -610,8 +657,9 @@ export class PascalRuntimeState {
         const inFlightKey = `${origin}|${apiKeyHash}|${wsInfo.projectName}`;
         let pending = this.workspaceProjectInFlight.get(inFlightKey);
         if (!pending) {
+          const scoped = makeScopedTimeoutSignal(30000);
           pending = (async () => {
-            const scenes = await listPascalScenes(origin, apiKey, signal, upstreamFetch);
+            const scenes = await listPascalScenes(origin, apiKey, scoped.signal, upstreamFetch);
             if (!defaults.projectId && scenes[0]) {
               defaults.projectId = scenes[0].id || scenes[0].projectId || "";
             }
@@ -645,9 +693,15 @@ export class PascalRuntimeState {
             }
 
             try {
-              let newProjectId = await createPascalProject(origin, apiKey, wsInfo.projectName, signal, upstreamFetch);
+              let newProjectId = await createPascalProject(
+                origin,
+                apiKey,
+                wsInfo.projectName,
+                scoped.signal,
+                upstreamFetch,
+              );
               if (!newProjectId || !resolvedWs) {
-                const refreshed = await listPascalScenes(origin, apiKey, signal, upstreamFetch);
+                const refreshed = await listPascalScenes(origin, apiKey, scoped.signal, upstreamFetch);
                 const created = refreshed.find(
                   (s) =>
                     (newProjectId && (s.id || s.projectId) === newProjectId) ||
@@ -682,12 +736,13 @@ export class PascalRuntimeState {
             }
             return null;
           })().finally(() => {
+            scoped.cleanup();
             this.workspaceProjectInFlight.delete(inFlightKey);
           });
           this.workspaceProjectInFlight.set(inFlightKey, pending);
         }
 
-        const resolved = await pending;
+        const resolved = await awaitWithAbort(pending, signal);
         if (resolved?.projectId && (workspaceId || resolved.workspaceId)) {
           this.workspaceProjectCache.set(wsCacheKey, resolved);
           return {
@@ -780,104 +835,156 @@ export class PascalRuntimeState {
       return cached.id;
     }
 
-    if (cached && cached.id && cached.revision) {
-      const upd = await updateAutomationSpec(origin, apiKey, workspaceId, cached.id, cached.revision, spec, signal, upstreamFetch);
-      if (upd.ok) {
-        const newRev = upd.json?.automation?.revision ?? cached.revision + 1;
-        this.automationCache.set(cacheKey, { id: cached.id, revision: newRev, instrHash });
-        this.log("info", "Updated saved automation trusted instructions", { autoName, id: cached.id, revision: newRev });
-        return cached.id;
+    let pending = this.automationEnsureInFlight.get(cacheKey);
+    if (pending) {
+      await awaitWithAbort(pending, signal);
+      const refreshed = this.automationCache.get(cacheKey);
+      if (refreshed && refreshed.instrHash === instrHash) {
+        return refreshed.id;
       }
     }
 
-    const listResp = await upstreamFetch(
-      `${origin}/api/workspace/automations?workspaceId=${encodeURIComponent(workspaceId)}`,
-      { headers: { Authorization: `Bearer ${apiKey}` }, signal },
-    );
-    if (listResp.ok) {
-      const listData = await listResp.json();
-      const existing = (listData?.automations || []).find(
-        (a) =>
-          a?.specification?.name === autoName &&
-          a?.specification?.projectId === projectId &&
-          a?.specification?.engine?.type === "model" &&
-          a?.specification?.engine?.modelId === modelId,
-      );
-      if (existing?.id) {
-        const existingSpec = existing.specification || {};
-        const existingHash = sha256(
-          `${existingSpec.instructions || ""}|${existingSpec.maxCredits || 0}|${existingSpec.maxDurationSeconds || 0}`,
+    const scoped = makeScopedTimeoutSignal(30000);
+    pending = (async () => {
+      const curCached = this.automationCache.get(cacheKey);
+      if (curCached && curCached.instrHash === instrHash) {
+        return curCached.id;
+      }
+
+      if (curCached && curCached.id && curCached.revision) {
+        const upd = await updateAutomationSpec(
+          origin,
+          apiKey,
+          workspaceId,
+          curCached.id,
+          curCached.revision,
+          spec,
+          scoped.signal,
+          upstreamFetch,
         );
-        const needsUpdate =
-          !existingSpec.enabled ||
-          (existingSpec.maxRunsPerHour || 0) < 60 ||
-          (existingSpec.maxCredits || 0) !== maxCredits ||
-          (existingSpec.maxDurationSeconds || 0) !== maxDurationSec ||
-          existingHash !== instrHash ||
-          (existingSpec.engine?.effort || "medium") !== eff;
-
-        let rev = existing.revision || 1;
-        if (needsUpdate) {
-          const upd = await updateAutomationSpec(origin, apiKey, workspaceId, existing.id, rev, spec, signal, upstreamFetch);
-          if (upd.ok) {
-            rev = upd.json?.automation?.revision ?? rev + 1;
-            this.log("info", "Synced saved automation trusted instructions", { autoName, id: existing.id, revision: rev });
-          } else {
-            this.log("warn", "Failed updating existing automation", {
-              id: existing.id,
-              status: upd.status,
-              text: upd.text.slice(0, 200),
-            });
-          }
+        if (upd.ok) {
+          const newRev = upd.json?.automation?.revision ?? curCached.revision + 1;
+          this.automationCache.set(cacheKey, { id: curCached.id, revision: newRev, instrHash });
+          this.log("info", "Updated saved automation trusted instructions", {
+            autoName,
+            id: curCached.id,
+            revision: newRev,
+          });
+          return curCached.id;
         }
-        this.automationCache.set(cacheKey, { id: existing.id, revision: rev, instrHash });
-        return existing.id;
       }
-    } else if (listResp.status === 401 || listResp.status === 403) {
-      const errText = await listResp.text().catch(() => "");
-      throw makePascalHttpError(
-        listResp.status,
-        `Failed to list saved automations (HTTP ${listResp.status}): ${errText.slice(0, 300)}`,
-      );
-    }
 
-    const createResp = await upstreamFetch(`${origin}/api/workspace/automations`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        workspaceId,
-        command: {
-          action: "create",
-          specification: spec,
+      const listResp = await upstreamFetch(
+        `${origin}/api/workspace/automations?workspaceId=${encodeURIComponent(workspaceId)}`,
+        { headers: { Authorization: `Bearer ${apiKey}` }, signal: scoped.signal },
+      );
+      if (listResp.ok) {
+        const listData = await listResp.json();
+        const existing = (listData?.automations || []).find(
+          (a) =>
+            a?.specification?.name === autoName &&
+            a?.specification?.projectId === projectId &&
+            a?.specification?.engine?.type === "model" &&
+            a?.specification?.engine?.modelId === modelId,
+        );
+        if (existing?.id) {
+          const existingSpec = existing.specification || {};
+          const existingHash = sha256(
+            `${existingSpec.instructions || ""}|${existingSpec.maxCredits || 0}|${existingSpec.maxDurationSeconds || 0}`,
+          );
+          const needsUpdate =
+            !existingSpec.enabled ||
+            (existingSpec.maxRunsPerHour || 0) < 60 ||
+            (existingSpec.maxCredits || 0) !== maxCredits ||
+            (existingSpec.maxDurationSeconds || 0) !== maxDurationSec ||
+            existingHash !== instrHash ||
+            (existingSpec.engine?.effort || "medium") !== eff;
+
+          let rev = existing.revision || 1;
+          let syncedHash = instrHash;
+          if (needsUpdate) {
+            const upd = await updateAutomationSpec(
+              origin,
+              apiKey,
+              workspaceId,
+              existing.id,
+              rev,
+              spec,
+              scoped.signal,
+              upstreamFetch,
+            );
+            if (upd.ok) {
+              rev = upd.json?.automation?.revision ?? rev + 1;
+              this.log("info", "Synced saved automation trusted instructions", {
+                autoName,
+                id: existing.id,
+                revision: rev,
+              });
+            } else {
+              syncedHash = existingHash;
+              this.log("warn", "Failed updating existing automation", {
+                id: existing.id,
+                status: upd.status,
+                text: upd.text.slice(0, 200),
+              });
+            }
+          }
+          this.automationCache.set(cacheKey, { id: existing.id, revision: rev, instrHash: syncedHash });
+          return existing.id;
+        }
+      } else if (listResp.status === 401 || listResp.status === 403) {
+        const errText = await listResp.text().catch(() => "");
+        throw makePascalHttpError(
+          listResp.status,
+          `Failed to list saved automations (HTTP ${listResp.status}): ${errText.slice(0, 300)}`,
+        );
+      } else {
+        await listResp.body?.cancel().catch(() => {});
+      }
+
+      const createResp = await upstreamFetch(`${origin}/api/workspace/automations`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
         },
-      }),
-      signal,
+        body: JSON.stringify({
+          workspaceId,
+          command: {
+            action: "create",
+            specification: spec,
+          },
+        }),
+        signal: scoped.signal,
+      });
+
+      const createText = await createResp.text().catch(() => "");
+      let createJson = null;
+      try {
+        createJson = JSON.parse(createText);
+      } catch {}
+      if (!createResp.ok) {
+        throw makePascalHttpError(
+          createResp.status,
+          `Failed to create saved automation ${autoName} (HTTP ${createResp.status}): ${createJson?.message || createText.slice(0, 300)}`,
+          createJson?.code || createJson?.error?.code || "",
+        );
+      }
+
+      const createdId = createJson?.automation?.id || createJson?.id;
+      const createdRev = createJson?.automation?.revision || 1;
+      if (!createdId) {
+        throw makePascalHttpError(502, `Created automation ${autoName} without id: ${createText.slice(0, 300)}`);
+      }
+      this.log("info", "Created Pascal saved automation (60 runs/hr)", { autoName, id: createdId, modelId, effort: eff });
+      this.automationCache.set(cacheKey, { id: createdId, revision: createdRev, instrHash });
+      return createdId;
+    })().finally(() => {
+      scoped.cleanup();
+      this.automationEnsureInFlight.delete(cacheKey);
     });
-
-    const createText = await createResp.text().catch(() => "");
-    let createJson = null;
-    try {
-      createJson = JSON.parse(createText);
-    } catch {}
-    if (!createResp.ok) {
-      throw makePascalHttpError(
-        createResp.status,
-        `Failed to create saved automation ${autoName} (HTTP ${createResp.status}): ${createJson?.message || createText.slice(0, 300)}`,
-        createJson?.code || createJson?.error?.code || "",
-      );
-    }
-
-    const createdId = createJson?.automation?.id || createJson?.id;
-    const createdRev = createJson?.automation?.revision || 1;
-    if (!createdId) {
-      throw makePascalHttpError(502, `Created automation ${autoName} without id: ${createText.slice(0, 300)}`);
-    }
-    this.log("info", "Created Pascal saved automation (60 runs/hr)", { autoName, id: createdId, modelId, effort: eff });
-    this.automationCache.set(cacheKey, { id: createdId, revision: createdRev, instrHash });
-    return createdId;
+    this.automationEnsureInFlight.set(cacheKey, pending);
+    return awaitWithAbort(pending, signal);
   }
 
   getCachedThread(threadKey) {
