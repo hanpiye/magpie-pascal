@@ -15,7 +15,8 @@
     - 检测到 Pascal Stage-1 短路或 3D 场景助手拒答时自动升级重试（最多 2 次）。
   - **Architect Responses 引擎**：`claude-opus-5-6-architect-pro`、`claude-opus-5-6-architect-high`（以及 `architect-medium` / `architect-low`）。
     - 直连 `/api/v1/responses`，支持 `previous_response_id` 增量续传、实时流式输出、`turn_in_progress` 排队重试与 `turn_not_found` 自动回放。
-- **多账号池安全隔离**：工作区、默认项目、Automation 槽位与 Responses 线程缓存均按 API Key 隔离，可直接配置多个 Pascal 账号做负载均衡与 Failover。
+- **多账号池安全隔离 & 按 Key 独立统计积分**：工作区、默认项目、Automation 槽位、Responses 线程缓存与**已用积分账本**均按 API Key 独立隔离持久化（存储在 Magpie 配置目录的 `pascal-credits-usage.json`，不写入明文密钥）。每个 Key 在 Magpie 用量卡片独立展示**今日已用 / 本月已用 / 累计已用积分**、可选预算进度条及一键**「重置此 Key 积分统计」**按钮。
+- **持久化线程缓存优化**：Architect Responses 模型（`claude-opus-5-6-architect-pro`、`claude-opus-5-6-architect-high` 等）将 `previous_response_id` 线程持久化到磁盘，剥离动态 `<system-reminder>` 对前缀哈希的干扰并固定同会话 `instructions`，避免重连或插件重载导致缓存失效。
 - **工作区隔离与自动轮换**：根据 Magpie 的 `X-Magpie-Work-Dir` 或系统提示中的工作目录自动查找/创建私有 Pascal 项目（`cc:<项目名>`）；检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2` / `-r3` 新线程。
 - **本地工具协议桥接**：自动压缩注入客户端工具目录，将 JSON 决策（及 `<tool_call>` 回退格式）还原为标准 Anthropic `tool_use` 块。
 - **内部辅助请求本地放行**：默认本地响应 Claude Code 的 Auto Mode 分类器、提示建议、话题分类与标题生成请求，节省 Pascal 积分。
@@ -93,6 +94,7 @@ magpie provider test pascal
 ```bash
 magpie plugin options magpie-pascal '{
   "maxCredits": 300,
+  "creditBudget": null,
   "architectProMaxCredits": null,
   "maxDurationSec": 600,
   "maxSlots": 5,

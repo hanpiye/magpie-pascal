@@ -19,11 +19,13 @@ import {
   detectInternalHousekeeping,
   emitAnthropicBlocks,
   encodeSse,
+  extractCreditsFromOutcome,
   extractEarliestUserGoal,
   extractLatestUserGoal,
   extractOutputTextFromResponse,
   extractPascalUsage,
   extractReasoningFromResponse,
+  extractStableMessageText,
   extractSystemText,
   extractTextFromContent,
   extractWorkspaceContextLines,
@@ -574,10 +576,25 @@ async function handleAutomationModelRun({
     ];
 
     for (let rIdx = 0; rIdx < retryHints.length && needsEscalationRetry(outcome, parsed); rIdx++) {
+      const skippedCredits = extractCreditsFromOutcome(outcome.resultObj, outcome.run);
+      const skippedUsage = extractPascalUsage(outcome.resultObj, outcome.run, outcome.outputText);
+      if (skippedCredits !== null || skippedUsage.inputTokens > 0) {
+        state.ledger?.recordRun(apiKeyHash, {
+          keyHint: apiKey.length >= 4 ? `…${apiKey.slice(-4)}` : "",
+          workspaceId,
+          model: outcome.resultObj?.model || target.modelId,
+          credits: skippedCredits,
+          inputTokens: skippedUsage.inputTokens,
+          outputTokens: skippedUsage.outputTokens,
+          cachedTokens: skippedUsage.cachedTokens,
+          countRun: false,
+        });
+      }
       state.log("warn", "Detected Pascal Stage-1 short-circuit; retrying with full workflow escalation", {
         attempt: rIdx + 1,
         firstRunId: outcome.run?.id,
         firstInputTokens: outcome.resultObj?.usage?.input_tokens ?? 0,
+        ...(skippedCredits !== null ? { firstCredits: skippedCredits } : {}),
       });
       retried = true;
       if (onPing) onPing();
@@ -606,6 +623,17 @@ async function handleAutomationModelRun({
       usageKeys,
       anthropicUsage,
     } = extractPascalUsage(resultObj, run, outputText);
+    const runCredits = extractCreditsFromOutcome(resultObj, run);
+    state.ledger?.recordRun(apiKeyHash, {
+      keyHint: apiKey.length >= 4 ? `…${apiKey.slice(-4)}` : "",
+      workspaceId,
+      model: resultObj?.model || target.modelId,
+      credits: runCredits,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      countRun: true,
+    });
     const { blocks: parsedBlocks, hasToolUse } = parsed;
 
     const finalBlocks = [];
@@ -819,9 +847,12 @@ async function handleArchitectResponses({
   const toolMetaMap = buildToolMetaMap(chatMsgs);
   const latestUserGoal = extractLatestUserGoal(chatMsgs);
   const earliestUserGoal = extractEarliestUserGoal(chatMsgs);
-  const instructions = buildResponsesInstructions(body, wsContext);
+  const freshInstructions = buildResponsesInstructions(body, wsContext);
+  const toolsHash = sha256(
+    [...allowedToolNames].sort().join(","),
+  );
 
-  const firstMsgFp = sha256(chatMsgs[0] ? extractTextFromContent(chatMsgs[0].content) : "empty");
+  const firstMsgFp = sha256(chatMsgs[0] ? extractStableMessageText(chatMsgs[0].content) : "empty");
   const sessionKey = magpieSession ? `${sha256(magpieSession)}:${firstMsgFp}` : firstMsgFp;
 
   if (
@@ -872,28 +903,46 @@ async function handleArchitectResponses({
 
   const projectId = resolvedProj.projectId;
   const projectName = resolvedProj.projectName;
+  const workspaceId = resolvedProj.workspaceId || "";
 
   const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${sessionKey}`;
-  const cachedThread = state.responsesThreadCache.get(threadKey);
+  const fallbackThreadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${firstMsgFp}`;
 
   const computePrefixHash = (count) => {
     const sample = chatMsgs
       .slice(0, count)
-      .map((m) => `${m.role}:${sha256(extractTextFromContent(m.content))}`)
+      .map((m) => `${m.role}:${sha256(extractStableMessageText(m.content))}`)
       .join("|");
     return sha256(sample);
   };
 
+  const matchThread = (cand) =>
+    Boolean(
+      cand &&
+        chatMsgs.length > cand.lastMsgCount &&
+        chatMsgs[cand.prevUserCount]?.role === "assistant" &&
+        computePrefixHash(cand.prevUserCount) === cand.prevUserHash,
+    );
+
+  let matchedThread = state.getCachedThread(threadKey);
+  if (!matchThread(matchedThread) && fallbackThreadKey !== threadKey) {
+    const fb = state.getCachedThread(fallbackThreadKey);
+    matchedThread = matchThread(fb) ? fb : null;
+  } else if (!matchThread(matchedThread)) {
+    matchedThread = null;
+  }
+
   let usePreviousId = null;
   let deltaStartIdx = 0;
-  if (
-    cachedThread &&
-    chatMsgs.length > cachedThread.lastMsgCount &&
-    chatMsgs[cachedThread.prevUserCount]?.role === "assistant" &&
-    computePrefixHash(cachedThread.prevUserCount) === cachedThread.prevUserHash
-  ) {
-    usePreviousId = cachedThread.lastResponseId;
-    deltaStartIdx = cachedThread.lastMsgCount;
+  // Pin byte-identical turn-1 instructions across delta turns when toolset hasn't changed,
+  // avoiding accidental prompt-cache prefix invalidation from changing git branch/date lines.
+  let instructions = freshInstructions;
+  if (matchedThread) {
+    usePreviousId = matchedThread.lastResponseId;
+    deltaStartIdx = matchedThread.lastMsgCount;
+    if (matchedThread.instructions && matchedThread.toolsHash === toolsHash) {
+      instructions = matchedThread.instructions;
+    }
   }
 
   const isPro = target.modelId === "architect-pro";
@@ -1226,9 +1275,9 @@ async function handleArchitectResponses({
     prevId,
     startIdx,
     extraHint = "",
-    { allowLiveChatStream = false, emit = null, onPing = null, initialOpened = null } = {},
+    { allowLiveChatStream = false, emit = null, onPing = null, initialOpened = null, initialPayload = null } = {},
   ) {
-    const payload = buildPayload(prevId, startIdx, extraHint);
+    let payload = initialPayload;
     const maxBusyRetries = 18;
     let transient5xxRetries = 0;
 
@@ -1241,6 +1290,7 @@ async function handleArchitectResponses({
         initialOpened = null;
         if (opened === preOpened) preOpenedConsumed = true;
       } else {
+        if (!payload) payload = buildPayload(prevId, startIdx, extraHint);
         opened = await openUpstreamOnce(payload);
       }
       if (opened.aborted || controller.signal.aborted) return null;
@@ -1300,8 +1350,10 @@ async function handleArchitectResponses({
 
   // Pre-stream probe of the initial POST /api/v1/responses so auth/quota/bad-request errors
   // return proper HTTP error statuses for Magpie failover before committing to a 200 SSE stream.
+  let initialPayload = null;
   try {
-    let attemptOpened = await openUpstreamOnce(buildPayload(usePreviousId, deltaStartIdx, ""));
+    initialPayload = buildPayload(usePreviousId, deltaStartIdx, "");
+    let attemptOpened = await openUpstreamOnce(initialPayload);
     if (attemptOpened.aborted || controller.signal.aborted) {
       cleanup();
       return anthropicErrorResponse(499, "api_error", "Request cancelled.");
@@ -1314,10 +1366,13 @@ async function handleArchitectResponses({
       state.log("warn", "previous_response_id not found; retrying with full conversation context", {
         previousResponseId: usePreviousId,
       });
-      state.responsesThreadCache.delete(threadKey);
+      state.deleteCachedThread(threadKey);
+      if (fallbackThreadKey !== threadKey) state.deleteCachedThread(fallbackThreadKey);
       usePreviousId = null;
       deltaStartIdx = 0;
-      attemptOpened = await openUpstreamOnce(buildPayload(null, 0, ""));
+      instructions = freshInstructions;
+      initialPayload = buildPayload(null, 0, "");
+      attemptOpened = await openUpstreamOnce(initialPayload);
       if (attemptOpened.aborted || controller.signal.aborted) {
         cleanup();
         return anthropicErrorResponse(499, "api_error", "Request cancelled.");
@@ -1368,15 +1423,18 @@ async function handleArchitectResponses({
         emit,
         onPing,
         initialOpened: preOpened,
+        initialPayload,
       });
     } catch (firstErr) {
       if (usePreviousId && (firstErr.httpStatus === 404 || firstErr.pascalCode === "turn_not_found")) {
         state.log("warn", "previous_response_id not found; retrying with full conversation context", {
           previousResponseId: usePreviousId,
         });
-        state.responsesThreadCache.delete(threadKey);
+        state.deleteCachedThread(threadKey);
+        if (fallbackThreadKey !== threadKey) state.deleteCachedThread(fallbackThreadKey);
         usePreviousId = null;
         deltaStartIdx = 0;
+        instructions = freshInstructions;
         outcome = await executeResponsesTurn(null, 0, "", {
           allowLiveChatStream: allowLiveChat,
           emit,
@@ -1418,15 +1476,17 @@ async function handleArchitectResponses({
     if (controller.signal.aborted) return null;
 
     if (outcome.respId && outcome.response?.status === "completed") {
-      state.responsesThreadCache.set(threadKey, {
+      const threadEntry = {
         lastResponseId: outcome.respId,
         lastMsgCount: chatMsgs.length + 1,
         prevUserCount: chatMsgs.length,
         prevUserHash: computePrefixHash(chatMsgs.length),
-      });
-      if (state.responsesThreadCache.size > 64) {
-        const oldestKey = state.responsesThreadCache.keys().next().value;
-        state.responsesThreadCache.delete(oldestKey);
+        instructions,
+        toolsHash,
+      };
+      state.setCachedThread(threadKey, threadEntry);
+      if (fallbackThreadKey !== threadKey) {
+        state.setCachedThread(fallbackThreadKey, threadEntry);
       }
     }
 
@@ -1439,6 +1499,17 @@ async function handleArchitectResponses({
       usageKeys,
       anthropicUsage,
     } = extractPascalUsage(outcome.response, null, outcome.outputText);
+    const turnCredits = extractCreditsFromOutcome(outcome.response, null);
+    state.ledger?.recordRun(apiKeyHash, {
+      keyHint: apiKey.length >= 4 ? `…${apiKey.slice(-4)}` : "",
+      workspaceId,
+      model: target.modelId,
+      credits: turnCredits,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      countRun: true,
+    });
     state.recordProjectTurnStats(origin, apiKeyHash, projectId, sessionKey, inputTokens);
 
     const finalBlocks = [];

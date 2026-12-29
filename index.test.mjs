@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -632,12 +633,14 @@ test("multi-account isolation, 401 sign-in expiry header, custom authorize, and 
   const badAuth = await hooks.auth.methods[1].authorize({ apiKey: "sk_live_revoked" });
   assert.equal(badAuth.type, "failed");
 
-  // auth.usage reports workspace & active slots without fabricating percentage
+  // auth.usage reports per-key spent credits & workspace slots without fabricating percentage
   const usageA = await hooks.auth.usage(async () => ({ type: "api", key: "sk_live_acct_a" }));
   assert.equal(usageA.user, "personal:user_a");
   assert.equal(usageA.signIn, "renewed");
   assert.equal(usageA.windows[0].used, undefined);
-  assert.match(usageA.windows[0].display, /1 project · 1 active slot/);
+  const wsWin = usageA.windows.find((w) => w.name === "Workspace");
+  assert.ok(wsWin);
+  assert.match(wsWin.display, /1 project · 1 active slot/);
 
   const usageB = await hooks.auth.usage(async () => ({ type: "api", key: "sk_live_acct_b" }));
   assert.equal(usageB.user, "organization:org_b");
@@ -852,5 +855,236 @@ test("extractPascalUsage handles OpenAI, Anthropic, run-level, and unreported ca
     magpie_cache_unknown: true,
   });
 });
+
+test("per-key credit ledger tracks each API key separately, persists across reloads, and resets per key", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-pascal-test-"));
+  try {
+    let runSeq = 0;
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      const method = (init.method || "GET").toUpperCase();
+      const authHdr = new Headers(init.headers).get("authorization") || "";
+      const isKeyA = authHdr.includes("sk_live_key_alpha");
+      if (u.includes("/api/scenes")) {
+        return Response.json({
+          scenes: [{ id: isKeyA ? "proj_a" : "proj_b", ownerId: isKeyA ? "user_a" : "user_b", name: "Default" }],
+        });
+      }
+      if (u.includes("/api/workspace/automations") && method === "GET") {
+        return Response.json({ automations: [] });
+      }
+      if (u.includes("/api/workspace/automations") && method === "POST") {
+        const payload = JSON.parse(init.body);
+        if (payload.command.action === "create") {
+          return Response.json({ automation: { id: `auto_${isKeyA ? "a" : "b"}`, revision: 1 } });
+        }
+        if (payload.command.action === "trigger") {
+          runSeq += 1;
+          return Response.json({ runId: `run_${isKeyA ? "a" : "b"}_${runSeq}` });
+        }
+      }
+      if (u.includes("/api/project-runs/")) {
+        // Key A triggers 1 Stage-1 short-circuit (0.25 credits) then succeeds (12.5 credits) -> total 12.75
+        if (u.endsWith("run_a_1")) {
+          return Response.json({
+            run: {
+              id: "run_a_1",
+              status: "completed",
+              credits: 0.25,
+              result: {
+                output_text: "I cannot access your local files here.",
+                usage: { input_tokens: 1500, output_tokens: 12 },
+              },
+            },
+          });
+        }
+        if (u.endsWith("run_a_2")) {
+          return Response.json({
+            run: {
+              id: "run_a_2",
+              status: "completed",
+              credits: 12.5,
+              result: {
+                output_text: JSON.stringify({ mode: "final", text: "Done for A" }),
+                usage: { input_tokens: 20000, output_tokens: 100 },
+              },
+            },
+          });
+        }
+        // Key B succeeds on first try (3.5 credits)
+        return Response.json({
+          run: {
+            id: "run_b_3",
+            status: "completed",
+            credits: 3.5,
+            result: {
+              output_text: "Done for B",
+              usage: { input_tokens: 5000, output_tokens: 40 },
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected: ${method} ${u}`);
+    };
+
+    const magpieMock = { ...makeMockMagpie(), cardActions: true };
+    const hooks1 = await PascalAuthPlugin({ directory: dir, magpie: magpieMock }, { _fetch: mockFetch, pollIntervalMs: 5 });
+
+    const authA = async () => ({ type: "api", key: "sk_live_key_alpha_1111", metadata: { creditBudget: 100 } });
+    const authB = async () => ({ type: "api", key: "sk_live_key_beta_2222" });
+
+    const loaderA = await hooks1.auth.loader(authA);
+    const loaderB = await hooks1.auth.loader(authB);
+
+    const resA = await loaderA.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5-6",
+        stream: false,
+        tools: [{ name: "Read", description: "Read file", input_schema: { properties: {} } }],
+        messages: [{ role: "user", content: "Inspect" }],
+      }),
+    });
+    assert.equal(resA.status, 200);
+
+    const resB = await loaderB.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-sonnet-5-6",
+        stream: false,
+        messages: [{ role: "user", content: "Hello" }],
+      }),
+    });
+    assert.equal(resB.status, 200);
+
+    // Reload plugin from the same directory to verify persistence on disk
+    const hooks2 = await PascalAuthPlugin({ directory: dir, magpie: magpieMock }, { _fetch: mockFetch });
+    const usageA = await hooks2.auth.usage(authA);
+    const usageB = await hooks2.auth.usage(authB);
+
+    // Key A includes both retry (0.25) + final (12.5) = 12.75 credits and has a budget bar
+    const budgetWinA = usageA.windows.find((w) => w.name === "Credit budget");
+    assert.ok(budgetWinA);
+    assert.equal(budgetWinA.amount, 12.75);
+    assert.equal(budgetWinA.limit, 100);
+    assert.equal(usageA.balance, "87.25 cr left");
+    assert.ok(usageA.actions?.some((a) => a.id === "reset-credits"));
+
+    // Key B is completely isolated: 3.5 credits, no budget bar
+    assert.equal(usageB.windows.find((w) => w.name === "Credit budget"), undefined);
+    assert.equal(usageB.balance, "3.5 cr used");
+    assert.match(usageB.windows.find((w) => w.name === "Total spent").display, /^3\.5 credits · 1 run/);
+
+    // Verify raw API keys are NEVER written to disk
+    const diskText = readFileSync(join(dir, "pascal-credits-usage.json"), "utf8");
+    assert.equal(diskText.includes("sk_live_key_alpha"), false);
+    assert.equal(diskText.includes("sk_live_key_beta"), false);
+
+    // Resetting Key A clears Key A without touching Key B
+    const resetRes = await hooks2.auth.action(authA, null, { id: "reset-credits" });
+    assert.ok(resetRes.message);
+    const usageAAfter = await hooks2.auth.usage(authA);
+    const usageBAfter = await hooks2.auth.usage(authB);
+    assert.equal(usageAAfter.windows.find((w) => w.name === "Credit budget").amount, 0);
+    assert.equal(usageBAfter.balance, "3.5 cr used");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Architect Responses persists previous_response_id across reloads, ignores dynamic <system-reminder>, and pins instructions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-pascal-thread-"));
+  try {
+    const sentPayloads = [];
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("/api/scenes")) {
+        return Response.json({ scenes: [{ id: "proj_cache", ownerId: "u_cache", name: "Default" }] });
+      }
+      if (u.endsWith("/api/v1/responses")) {
+        const body = JSON.parse(init.body);
+        sentPayloads.push(body);
+        const turn = sentPayloads.length;
+        const id = `resp_cache_${turn}`;
+        const cached = turn > 1 ? 800 : 0;
+        return new Response(
+          makeSseStream([
+            { type: "response.created", response: { id } },
+            {
+              type: "response.completed",
+              response: {
+                id,
+                status: "completed",
+                output_text: `Reply ${turn}`,
+                usage: {
+                  input_tokens: 1000,
+                  output_tokens: 20,
+                  input_tokens_details: { cached_tokens: cached },
+                },
+              },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      throw new Error(`Unexpected: ${u}`);
+    };
+
+    const authFn = async () => ({ type: "api", key: "sk_live_cache_persist_key" });
+
+    // Turn 1 in plugin instance #1
+    const hooks1 = await PascalAuthPlugin({ directory: dir }, { _fetch: mockFetch });
+    const loader1 = await hooks1.auth.loader(authFn);
+    const r1 = await loader1.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "sess-1" },
+      body: JSON.stringify({
+        model: "claude-opus-5-6-architect-pro",
+        stream: false,
+        system: "Working directory: /Users/dev/demo\nGit branch: main\nToday's date: 2026-12-28",
+        messages: [
+          { role: "user", content: "Explain architecture\n<system-reminder>time=10:00</system-reminder>" },
+        ],
+      }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(sentPayloads[0].previous_response_id, undefined);
+
+    // Turn 2 in a FRESH plugin instance #2 (simulates Magpie restart), with:
+    // - different x-magpie-session header
+    // - mutated <system-reminder> inside Turn 1 user message
+    // - changed Git branch / Today's date in system prompt
+    const hooks2 = await PascalAuthPlugin({ directory: dir }, { _fetch: mockFetch });
+    const loader2 = await hooks2.auth.loader(authFn);
+    const r2 = await loader2.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-session": "sess-restarted-2" },
+      body: JSON.stringify({
+        model: "claude-opus-5-6-architect-pro",
+        stream: false,
+        system: "Working directory: /Users/dev/demo\nGit branch: feat/cache\nToday's date: 2026-12-29",
+        messages: [
+          { role: "user", content: "Explain architecture\n<system-reminder>time=15:09</system-reminder>" },
+          { role: "assistant", content: "Reply 1" },
+          { role: "user", content: "Now add caching" },
+        ],
+      }),
+    });
+    assert.equal(r2.status, 200);
+    const data2 = await r2.json();
+    // Reused persisted previous_response_id!
+    assert.equal(sentPayloads[1].previous_response_id, "resp_cache_1");
+    // Sent ONLY the delta message!
+    assert.equal(sentPayloads[1].input, "Now add caching");
+    // Pinned byte-identical turn-1 instructions so prompt cache prefix stays intact!
+    assert.equal(sentPayloads[1].instructions, sentPayloads[0].instructions);
+    // Reported 80% cache hit cleanly!
+    assert.equal(data2.usage.input_tokens, 200);
+    assert.equal(data2.usage.cache_read_input_tokens, 800);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

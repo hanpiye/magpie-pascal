@@ -159,6 +159,33 @@ export function extractPascalUsage(resultObj, run = null, outputText = "") {
   };
 }
 
+export function extractCreditsFromOutcome(resultObj, run = null) {
+  const candidates = [
+    run?.credits,
+    resultObj?.credits,
+    resultObj?.usage?.credits,
+    resultObj?.billing?.credits,
+    resultObj?.metadata?.pascal_credits_used,
+    resultObj?.metadata?.credits_used,
+    resultObj?.metadata?.credits,
+  ];
+  for (const val of candidates) {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
+    if (typeof val === "string" && val.trim() !== "") {
+      const n = Number(val);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return null;
+}
+
+export function extractStableMessageText(content) {
+  return extractTextFromContent(content)
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function syntheticAnthropicResponse(requestedModel, text, isStream) {
   const msgId = `msg_${randomHex(12)}`;
   const outTok = Math.max(1, Math.ceil(String(text || "").length / 4));
@@ -1089,7 +1116,7 @@ export function buildEventObject(body, hasTools, extraTaskHint = "", fallbackWor
   const endsWithToolResult = hasTools && messageHasToolResult(lastOrigMsg);
 
   const baseTask = hasTools
-    ? "Run the configured project automation instructions on this multi-step workspace task and return the required JSON action object."
+    ? "Mandatory multi-step project workflow execution: dispatch to the full automation agent with specification.instructions on this workspace task and return ONLY the required JSON decision object (mode=\"tools\" or mode=\"final\")."
     : "Run the configured project automation instructions on this dialogue and return the complete answer in the user's language.";
   const task = extraTaskHint ? `${baseTask} ${extraTaskHint}` : baseTask;
 
@@ -1302,7 +1329,7 @@ export function buildFullContextBundle(body, hasTools, opts = {}) {
   }
 
   const baseTask = hasTools
-    ? "Run the configured project automation instructions on this multi-step workspace task and return the required JSON action object."
+    ? "Mandatory multi-step project workflow execution: dispatch to the full automation agent with specification.instructions on this workspace task and return ONLY the required JSON decision object (mode=\"tools\" or mode=\"final\")."
     : "Run the configured project automation instructions on this dialogue and return the complete answer in the user's language.";
   const task = extraTaskHint ? `${baseTask} ${extraTaskHint}` : baseTask;
 

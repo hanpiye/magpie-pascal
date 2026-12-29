@@ -1,3 +1,5 @@
+import path from "node:path";
+import { formatCredits, PascalCreditLedger } from "./src/credit-ledger.mjs";
 import { createPascalFetch } from "./src/handler.mjs";
 import {
   ALL_MODELS,
@@ -35,7 +37,9 @@ import {
   cleanMessageText,
   compactReadLineNumbers,
   detectInternalHousekeeping,
+  extractCreditsFromOutcome,
   extractPascalUsage,
+  extractStableMessageText,
   extractWorkspaceProjectInfo,
   findLatestGenerationScene,
   isCompactedContinuation,
@@ -123,6 +127,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
     workspaceId: String(opts.workspaceId ?? env.PASCAL_WORKSPACE_ID ?? "").trim(),
     projectId: String(opts.projectId ?? env.PASCAL_PROJECT_ID ?? "").trim(),
     maxCredits: parseNumberOption(opts.maxCredits, env.PASCAL_MAX_CREDITS, 300, 1),
+    creditBudget: parseOptionalPositiveNumber(opts.creditBudget, env.PASCAL_CREDIT_BUDGET),
     architectProMaxCredits: parseOptionalPositiveNumber(
       opts.architectProMaxCredits,
       env.PASCAL_ARCHITECT_PRO_MAX_CREDITS,
@@ -194,7 +199,14 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
   };
 
   const log = createLogger(client);
-  const state = new PascalRuntimeState(log);
+  const ledgerPath =
+    typeof opts.ledgerPath === "string"
+      ? opts.ledgerPath
+      : typeof input?.directory === "string" && input.directory.trim()
+        ? path.join(input.directory.trim(), "pascal-credits-usage.json")
+        : "";
+  const ledger = new PascalCreditLedger(ledgerPath, log);
+  const state = new PascalRuntimeState(log, ledger);
 
   async function authorizeCustomApiKey(inputs, { signal } = {}) {
     const key = String(inputs?.apiKey || "").trim();
@@ -234,11 +246,13 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
         };
       }
 
+      const explicitBudget = parseOptionalPositiveNumber(inputs?.creditBudget, undefined);
       const metadata = {
         email: resolvedWorkspaceId,
         ...(explicitWorkspaceId ? { workspaceId: explicitWorkspaceId } : {}),
         ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
         ...(explicitOrigin ? { origin } : {}),
+        ...(explicitBudget ? { creditBudget: explicitBudget } : {}),
       };
       return { type: "success", key, metadata };
     } catch (err) {
@@ -368,6 +382,20 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
             },
             {
               type: "text",
+              key: "creditBudget",
+              message: "Credit budget for this key (optional, e.g. 1000)",
+              messages: { zh: "此 Key 积分预算上限（可选，如 1000，填写后显示剩余进度条）" },
+              placeholder: "1000",
+              required: false,
+              validate: (v) => {
+                const s = String(v ?? "").trim();
+                if (!s) return undefined;
+                const n = Number(s);
+                return Number.isFinite(n) && n > 0 ? undefined : "Enter a positive number";
+              },
+            },
+            {
+              type: "text",
               key: "origin",
               message: "Pascal API origin (optional)",
               messages: { zh: "Pascal 服务地址（可选，默认 https://editor.pascal.app）" },
@@ -413,12 +441,68 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
         const settings = getSettings(auth);
         const origin = settings.origin;
         const apiKey = auth.key.trim();
+        const apiKeyHash = sha256(apiKey);
+        const acct = ledger.getAccount(apiKeyHash);
+        const budget = parseOptionalPositiveNumber(auth?.metadata?.creditBudget, defaults.creditBudget);
         const signal = AbortSignal.timeout(10000);
+
+        const buildCreditWindows = () => {
+          const wins = [];
+          if (budget && budget > 0) {
+            const remaining = Math.max(0, budget - acct.totalCredits);
+            wins.push({
+              name: "Credit budget",
+              amount: Number(acct.totalCredits.toFixed(2)),
+              limit: budget,
+              unit: "credits",
+              display: `${formatCredits(acct.totalCredits)} / ${formatCredits(budget)} credits (${formatCredits(remaining)} left)`,
+            });
+          }
+          wins.push({
+            name: "Today spent",
+            display: `${formatCredits(acct.todayCredits)} credits · ${acct.todayRuns} run${acct.todayRuns === 1 ? "" : "s"}`,
+            aside: true,
+          });
+          wins.push({
+            name: "Month spent",
+            display: `${formatCredits(acct.monthCredits)} credits`,
+            aside: true,
+          });
+          const cachePart =
+            acct.totalInputTokens > 0
+              ? ` · cache ${((acct.totalCachedTokens / acct.totalInputTokens) * 100).toFixed(1)}%`
+              : "";
+          const unmeteredPart =
+            acct.unmeteredRuns > 0 ? ` (+${acct.unmeteredRuns} unmetered)` : "";
+          wins.push({
+            name: "Total spent",
+            display: `${formatCredits(acct.totalCredits)} credits · ${acct.totalRuns} run${acct.totalRuns === 1 ? "" : "s"}${cachePart}${unmeteredPart}`,
+            aside: true,
+          });
+          return wins;
+        };
+
+        const actions = magpie?.cardActions
+          ? [
+              {
+                id: "reset-credits",
+                label: "Reset credit counter",
+                labels: { zh: "重置此 Key 积分统计" },
+                confirm: "Reset the local spent-credits counter for this Pascal API key?",
+                confirms: { zh: "确认清空当前 Pascal API Key 的本地已用积分统计？" },
+              },
+            ]
+          : undefined;
+
+        const balanceLabel =
+          budget && budget > 0
+            ? `${formatCredits(Math.max(0, budget - acct.totalCredits))} cr left`
+            : `${formatCredits(acct.totalCredits)} cr used`;
 
         try {
           const scenes = await listPascalScenes(origin, apiKey, signal, upstreamFetch);
           const first = scenes[0];
-          const workspaceId = settings.workspaceId || extractWorkspaceIdFromScene(first);
+          const workspaceId = settings.workspaceId || acct.workspaceId || extractWorkspaceIdFromScene(first);
           let slotCount = 0;
 
           if (workspaceId) {
@@ -441,23 +525,46 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
           return {
             plan: "Pascal API",
             ...(workspaceId ? { user: workspaceId } : {}),
+            balance: balanceLabel,
             signIn: "renewed",
             windows: [
+              ...buildCreditWindows(),
               {
                 name: "Workspace",
                 display: `${scenes.length} project${scenes.length === 1 ? "" : "s"} · ${slotCount} active slot${slotCount === 1 ? "" : "s"} (max ${settings.maxSlots}×60 runs/hr)`,
                 aside: true,
               },
             ],
+            ...(actions ? { actions } : {}),
           };
         } catch (err) {
           const expired = err?.httpStatus === 401;
           return {
             plan: "Pascal API",
+            ...(acct.workspaceId ? { user: acct.workspaceId } : {}),
+            balance: balanceLabel,
             error: err?.message || "Unable to reach Pascal API",
             signIn: expired ? "expired" : "kept",
+            windows: buildCreditWindows(),
+            ...(actions ? { actions } : {}),
           };
         }
+      },
+
+      async action(getAuth, _provider, { id } = {}) {
+        const auth = await getAuth();
+        if (auth?.type !== "api" || !auth.key) {
+          throw new Error("Not signed in");
+        }
+        if (id === "reset-credits") {
+          const key = auth.key.trim();
+          ledger.resetAccount(sha256(key), key.length >= 4 ? `…${key.slice(-4)}` : "");
+          return {
+            message: "Reset credit counter for this API key",
+            messages: { zh: "已重置当前 API Key 的积分统计" },
+          };
+        }
+        throw new Error(`Unknown action: ${id}`);
       },
     },
 
@@ -493,6 +600,8 @@ export const _internal = {
   resolveEffort,
   resolveTargetEngine,
   PascalRuntimeState,
+  PascalCreditLedger,
+  formatCredits,
   createPascalFetch,
   listPascalScenes,
   createPascalProject,
@@ -512,7 +621,9 @@ export const _internal = {
   cleanMessageText,
   compactReadLineNumbers,
   detectInternalHousekeeping,
+  extractCreditsFromOutcome,
   extractPascalUsage,
+  extractStableMessageText,
   extractWorkspaceProjectInfo,
   findLatestGenerationScene,
   isCompactedContinuation,

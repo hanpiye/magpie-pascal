@@ -1,6 +1,6 @@
 {
   "name": "magpie-pascal",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Magpie & OpenCode provider plugin for Pascal Editor (Claude 5.6, Architect Pro/High, and Automations models)",
   "type": "module",
   "main": "./opencode.mjs",
@@ -40,7 +40,7 @@
   },
   "scripts": {
     "test": "node --test index.test.mjs",
-    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/protocol.mjs && node --check src/pascal-client.mjs && node --check src/handler.mjs"
+    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/protocol.mjs && node --check src/pascal-client.mjs && node --check src/handler.mjs && node --check src/credit-ledger.mjs"
   },
   "magpie": {
     "name": "Pascal",

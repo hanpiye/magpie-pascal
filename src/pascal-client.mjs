@@ -386,16 +386,22 @@ export async function cancelPascalRun(
 }
 
 export class PascalRuntimeState {
-  constructor(log = () => {}) {
+  constructor(log = () => {}, ledger = null) {
     this.log = log;
+    this.ledger = ledger;
     // key: `${origin}|${apiKeyHash}` -> { projectId, workspaceId }
     this.accountDefaultsCache = new Map();
     // key: `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${effort}|${slot}` -> { id, revision, instrHash }
     this.automationCache = new Map();
     // key: `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${effort}` -> slot (1..maxSlots)
     this.activeSlotMap = new Map();
-    // key: `${origin}|${apiKeyHash}|${projectId}|${modelId}|${sessionKey}` -> { lastResponseId, lastMsgCount, prevUserCount, prevUserHash }
+    // key: `${origin}|${apiKeyHash}|${projectId}|${modelId}|${sessionKey}` -> { lastResponseId, lastMsgCount, prevUserCount, prevUserHash, instructions, toolsHash }
     this.responsesThreadCache = new Map();
+    if (ledger?.threads) {
+      for (const [k, v] of ledger.threads.entries()) {
+        this.responsesThreadCache.set(k, v);
+      }
+    }
     // key: `${origin}|${apiKeyHash}|${workspacePath}` -> entry
     this.workspaceProjectCache = new Map();
     // key: `${origin}|${apiKeyHash}|${baseProjectName}` -> Promise<entry>
@@ -872,6 +878,27 @@ export class PascalRuntimeState {
     this.log("info", "Created Pascal saved automation (60 runs/hr)", { autoName, id: createdId, modelId, effort: eff });
     this.automationCache.set(cacheKey, { id: createdId, revision: createdRev, instrHash });
     return createdId;
+  }
+
+  getCachedThread(threadKey) {
+    return this.responsesThreadCache.get(threadKey) ?? this.ledger?.getThread(threadKey);
+  }
+
+  setCachedThread(threadKey, value) {
+    if (!threadKey || !value) return;
+    this.responsesThreadCache.delete(threadKey);
+    this.responsesThreadCache.set(threadKey, value);
+    while (this.responsesThreadCache.size > 64) {
+      const oldestKey = this.responsesThreadCache.keys().next().value;
+      this.responsesThreadCache.delete(oldestKey);
+    }
+    this.ledger?.setThread(threadKey, value);
+  }
+
+  deleteCachedThread(threadKey) {
+    if (!threadKey) return;
+    this.responsesThreadCache.delete(threadKey);
+    this.ledger?.deleteThread(threadKey);
   }
 
   cancelAllInFlight() {

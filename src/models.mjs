@@ -33,7 +33,7 @@ export const PRIMARY_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "1M · Pro",
+    tag: "Pro · Cache",
   },
   {
     id: "claude-opus-5-6-architect-high",
@@ -42,7 +42,7 @@ export const PRIMARY_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "1M · High",
+    tag: "High · Cache",
   },
   {
     id: "claude-sonnet-5-6",
@@ -81,7 +81,7 @@ export const EXTRA_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "Responses",
+    tag: "Med · Cache",
   },
   {
     id: "architect-low",
@@ -90,7 +90,7 @@ export const EXTRA_MODELS = [
     output: 128000,
     reasoning: true,
     variants: {},
-    tag: "Responses",
+    tag: "Low · Cache",
   },
   {
     id: "gpt-6-3-astra",
