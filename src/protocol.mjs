@@ -159,7 +159,7 @@ export function extractPascalUsage(resultObj, run = null, outputText = "") {
   };
 }
 
-export function extractCreditsFromOutcome(resultObj, run = null) {
+export function extractCreditsFromOutcome(resultObj, run = null, responseHeaders = null) {
   const candidates = [
     run?.credits,
     resultObj?.credits,
@@ -168,6 +168,9 @@ export function extractCreditsFromOutcome(resultObj, run = null) {
     resultObj?.metadata?.pascal_credits_used,
     resultObj?.metadata?.credits_used,
     resultObj?.metadata?.credits,
+    responseHeaders?.get?.("x-pascal-credits-used"),
+    responseHeaders?.get?.("x-pascal-credits"),
+    responseHeaders?.get?.("x-credits-used"),
   ];
   for (const val of candidates) {
     if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;

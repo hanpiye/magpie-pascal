@@ -1,6 +1,6 @@
 {
   "name": "magpie-pascal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Magpie & OpenCode provider plugin for Pascal Editor (Claude 5.6, Architect Pro/High, and Automations models)",
   "type": "module",
   "main": "./opencode.mjs",

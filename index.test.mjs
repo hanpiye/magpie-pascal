@@ -1086,5 +1086,145 @@ test("Architect Responses persists previous_response_id across reloads, ignores 
   }
 });
 
+test("Architect Responses isolates threads by toolsHash and effort=none avoids unnecessary Stage-1 retries", async () => {
+  const responsePayloads = [];
+  let autoTriggers = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "proj_iso", ownerId: "u_iso", name: "Default" }] });
+    }
+    if (u.endsWith("/api/v1/responses")) {
+      const body = JSON.parse(init.body);
+      responsePayloads.push(body);
+      const id = `resp_iso_${responsePayloads.length}`;
+      return new Response(
+        makeSseStream([
+          { type: "response.created", response: { id } },
+          {
+            type: "response.completed",
+            response: {
+              id,
+              status: "completed",
+              output_text: JSON.stringify({ mode: "final", text: `Reply ${responsePayloads.length}` }),
+              usage: { input_tokens: 1000, output_tokens: 20, input_tokens_details: { cached_tokens: 0 } },
+            },
+          },
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream", "x-pascal-credits-used": "1.25" } },
+      );
+    }
+    if (u.includes("/api/workspace/automations") && method === "GET") {
+      return Response.json({ automations: [] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "POST") {
+      const payload = JSON.parse(init.body);
+      if (payload.command.action === "create") {
+        return Response.json({ automation: { id: "auto_fast", revision: 1 } });
+      }
+      if (payload.command.action === "trigger") {
+        autoTriggers += 1;
+        return Response.json({ runId: `run_fast_${autoTriggers}` });
+      }
+    }
+    if (u.includes("/api/project-runs/")) {
+      return Response.json({
+        run: {
+          id: "run_fast_1",
+          status: "completed",
+          credits: 0.003,
+          result: {
+            output_text: "Short title summary",
+            usage: { input_tokens: 550, output_tokens: 15, input_tokens_details: { cached_tokens: 0 } },
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected: ${method} ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin({}, { _fetch: mockFetch, pollIntervalMs: 5 });
+  const authFn = async () => ({ type: "api", key: "sk_live_iso_test_key" });
+  const loader = await hooks.auth.loader(authFn);
+
+  const tools12 = [
+    { name: "Read", description: "Read", input_schema: { properties: {} } },
+    { name: "Write", description: "Write", input_schema: { properties: {} } },
+    { name: "Edit", description: "Edit", input_schema: { properties: {} } },
+    { name: "Bash", description: "Bash", input_schema: { properties: {} } },
+    { name: "Glob", description: "Glob", input_schema: { properties: {} } },
+  ];
+  const tools4 = tools12.slice(0, 4);
+
+  // Main turn 1 (5 tools)
+  await loader.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "s-iso" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-pro",
+      stream: false,
+      tools: tools12,
+      messages: [{ role: "user", content: "Start task" }],
+    }),
+  });
+
+  // Interleaved sidecar turn (4 tools) on same session & history
+  await loader.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "s-iso" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-pro",
+      stream: false,
+      tools: tools4,
+      messages: [
+        { role: "user", content: "Start task" },
+        { role: "assistant", content: "Reply 1" },
+        { role: "user", content: "Sidecar prompt" },
+      ],
+    }),
+  });
+
+  // Main turn 2 (5 tools) -> must chain onto resp_iso_1 with identical instructions, NOT sidecar's resp_iso_2!
+  await loader.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": "s-iso" },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-pro",
+      stream: false,
+      tools: tools12,
+      messages: [
+        { role: "user", content: "Start task" },
+        { role: "assistant", content: "Reply 1" },
+        { role: "user", content: "Continue main task" },
+      ],
+    }),
+  });
+
+  assert.equal(responsePayloads[0].previous_response_id, undefined);
+  assert.equal(responsePayloads[1].previous_response_id, undefined);
+  assert.equal(responsePayloads[2].previous_response_id, "resp_iso_1");
+  assert.equal(responsePayloads[2].instructions, responsePayloads[0].instructions);
+
+  // Credits from x-pascal-credits-used header were counted (3 * 1.25 = 3.75)
+  const usageBefore = await hooks.auth.usage(authFn);
+  assert.equal(usageBefore.balance, "3.75 cr used");
+
+  // Automation with effort="none" should NOT trigger wasted Stage-1 retries on concise plain-text reply
+  const fastRes = await loader.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-effort": "none" },
+    body: JSON.stringify({
+      model: "claude-haiku-5-5",
+      stream: false,
+      tools: tools4,
+      messages: [{ role: "user", content: "Summarize briefly" }],
+    }),
+  });
+  assert.equal(fastRes.status, 200);
+  assert.equal(autoTriggers, 1);
+});
+
 
 

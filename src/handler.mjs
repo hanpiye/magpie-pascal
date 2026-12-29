@@ -554,6 +554,7 @@ async function handleAutomationModelRun({
       const txt = out.outputText || "";
       if (looksLikePascalSceneRefusal(txt)) return true;
       if (hasTools && looksLikePascalCannedGreeting(txt)) return true;
+      if (eff === "none") return false;
       if (hasTools && !endsWithToolResult && inTok > 0 && inTok < 18000) {
         return true;
       }
@@ -905,8 +906,8 @@ async function handleArchitectResponses({
   const projectName = resolvedProj.projectName;
   const workspaceId = resolvedProj.workspaceId || "";
 
-  const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${sessionKey}`;
-  const fallbackThreadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${firstMsgFp}`;
+  const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${toolsHash}|${sessionKey}`;
+  const fallbackThreadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${toolsHash}|${firstMsgFp}`;
 
   const computePrefixHash = (count) => {
     const sample = chatMsgs
@@ -1324,6 +1325,9 @@ async function handleArchitectResponses({
       }
 
       const res = await consumeUpstreamStream(opened.upstream, { allowLiveChatStream, emit, onPing });
+      if (res && !res.failedErr) {
+        res.upstreamHeaders = opened.upstream.headers;
+      }
       if (res.failedErr) {
         const code = res.failedErr?.code || "";
         if (code === "turn_in_progress" && busyAttempt < maxBusyRetries && res.liveIdx === 0) {
@@ -1499,7 +1503,7 @@ async function handleArchitectResponses({
       usageKeys,
       anthropicUsage,
     } = extractPascalUsage(outcome.response, null, outcome.outputText);
-    const turnCredits = extractCreditsFromOutcome(outcome.response, null);
+    const turnCredits = extractCreditsFromOutcome(outcome.response, null, outcome.upstreamHeaders);
     state.ledger?.recordRun(apiKeyHash, {
       keyHint: apiKey.length >= 4 ? `…${apiKey.slice(-4)}` : "",
       workspaceId,
@@ -1511,6 +1515,15 @@ async function handleArchitectResponses({
       countRun: true,
     });
     state.recordProjectTurnStats(origin, apiKeyHash, projectId, sessionKey, inputTokens);
+
+    const pascalHeaders = {};
+    if (outcome.upstreamHeaders?.forEach) {
+      outcome.upstreamHeaders.forEach((v, k) => {
+        if (/^x-(?:pascal|credit|usage|cost|ratelimit)/i.test(k)) {
+          pascalHeaders[k] = v;
+        }
+      });
+    }
 
     const finalBlocks = [];
     if (outcome.reasoningText) {
@@ -1527,11 +1540,16 @@ async function handleArchitectResponses({
       respId: outcome.respId,
       model: target.modelId,
       status: outcome.response?.status || "completed",
+      instructionsHash: sha256(instructions),
       inputTokens,
       cachedTokens,
       ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+      ...(turnCredits !== null ? { credits: turnCredits } : {}),
       cacheReported,
       usageKeys,
+      usageRaw: outcome.response?.usage || null,
+      responseKeys: outcome.response && typeof outcome.response === "object" ? Object.keys(outcome.response) : [],
+      ...(Object.keys(pascalHeaders).length > 0 ? { pascalHeaders } : {}),
       outputTokens,
       stopReason,
       deltaMode: Boolean(usePreviousId),
